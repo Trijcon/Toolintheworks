@@ -4,6 +4,8 @@
 roblox_state*.json
 # Fleet identity cookie stores are session secrets too
 states/
+# Local scratch databases from demos/smoke tests
+smoke_fleet.db
 
 # Logs
 *.log
