@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "toolintheworks"
+version = "0.1.0"
+description = "Async browser-fleet orchestrator with browser sessions, proxies, identities, captcha and temp-mail clients"
+requires-python = ">=3.11"
+dependencies = [
+    "playwright>=1.40.0",
+    "python-dotenv>=1.0.0",
+    "redis>=5.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "fakeredis[lua]>=2.20",
+]
+
+[tool.setuptools]
+packages = ["browser", "roblox", "captcha", "mail", "fleet"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
