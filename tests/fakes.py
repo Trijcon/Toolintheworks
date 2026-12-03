@@ -11,6 +11,34 @@ from __future__ import annotations
 from playwright.async_api import Error as PlaywrightError
 
 
+class FakeAPIResponse:
+    def __init__(self, status: int = 401, payload: dict | None = None):
+        self.status = status
+        self._payload = payload if payload is not None else {}
+
+    async def json(self) -> dict:
+        return self._payload
+
+
+class FakeRequestContext:
+    """Fake of the context's HTTP request API.
+
+    ``response`` may be a single FakeAPIResponse (returned forever) or a
+    list, which is consumed in order - the last one sticks.
+    """
+
+    def __init__(self, response: FakeAPIResponse | list[FakeAPIResponse] | None = None):
+        self.calls: list[str] = []
+        self.script = list(response) if isinstance(response, list) else None
+        self.response = response if isinstance(response, FakeAPIResponse) else FakeAPIResponse()
+
+    async def get(self, url: str) -> FakeAPIResponse:
+        self.calls.append(url)
+        if self.script:
+            self.response = self.script.pop(0)
+        return self.response
+
+
 class FakePage:
     def __init__(self, context: FakeContext):
         self.context = context
@@ -19,6 +47,10 @@ class FakePage:
         self.default_navigation_timeout: int | None = None
         self.goto_calls: list[tuple[str, str]] = []
         self.goto_error: Exception | None = None
+        self.fill_calls: list[tuple[str, str]] = []
+        self.click_calls: list[str] = []
+        # Selector -> FakeElement or None; lets tests script query_selector.
+        self.elements: dict[str, "FakeElement | None"] = {}
 
     def set_default_navigation_timeout(self, timeout_ms: int) -> None:
         self.default_navigation_timeout = timeout_ms
@@ -31,8 +63,25 @@ class FakePage:
             raise self.goto_error
         self.url = url
 
+    async def fill(self, selector: str, value: str) -> None:
+        self.fill_calls.append((selector, value))
+
+    async def click(self, selector: str) -> None:
+        self.click_calls.append(selector)
+
+    async def query_selector(self, selector: str):
+        return self.elements.get(selector)
+
     async def close(self) -> None:
         self.is_open = False
+
+
+class FakeElement:
+    def __init__(self, text: str = ""):
+        self.text = text
+
+    async def text_content(self) -> str:
+        return self.text
 
 
 class FakeContext:
@@ -42,6 +91,11 @@ class FakeContext:
         self.pages: list[FakePage] = []
         self.close_calls = 0
         self.new_page_error: Exception | None = None
+        self.init_kwargs: dict = {}
+        self.storage_state_paths: list[str | None] = []
+        # API responses default to 401 (not logged in); tests may override.
+        default = getattr(browser, "default_api_response", None) if browser else None
+        self.request = FakeRequestContext(default)
 
     @property
     def browser(self):
@@ -60,6 +114,10 @@ class FakeContext:
         self.pages.append(page)
         return page
 
+    async def storage_state(self, path: str | None = None) -> dict:
+        self.storage_state_paths.append(path)
+        return {"cookies": [{"name": "fake", "value": "1"}], "origins": []}
+
     async def close(self) -> None:
         self.close_calls += 1
         self.closed = True
@@ -74,12 +132,16 @@ class FakeBrowserType:
         self.launch_kwargs: list[dict] = []
         self.launch_error: Exception | None = None
         self.launched: list[FakeBrowser] = []
+        # Pre-seeds FakeRequestContext responses for contexts created by
+        # this driver (used by CLI tests before a context is reachable).
+        self.default_api_response: FakeAPIResponse | None = None
 
     async def launch(self, **kwargs) -> FakeBrowser:
         self.launch_kwargs.append(kwargs)
         if self.launch_error is not None:
             raise self.launch_error
         browser = FakeBrowser(self, kwargs.get("headless", False))
+        browser.default_api_response = self.default_api_response
         self.launched.append(browser)
         return browser
 
@@ -99,6 +161,7 @@ class FakeBrowser:
         if not self.connected:
             raise PlaywrightError("Browser has been closed")
         context = FakeContext(self)
+        context.init_kwargs = kwargs
         self.contexts.append(context)
         return context
 

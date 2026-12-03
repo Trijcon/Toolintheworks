@@ -1,20 +1,23 @@
-"""Entry point for the two supported commands:
+"""Entry point for the supported commands:
 
     python main.py test      # launch, navigate to Roblox, print the URL, shut down
     python main.py browser   # open Roblox visibly and keep it open until Ctrl+C
+    python main.py login     # log in (ROBLOX_USERNAME/EMAIL + ROBLOX_PASSWORD) and save the session
 
-No signup or login automation lives here, and no Roblox credentials are
-required for either command.
+No signup automation lives here. Credentials are required only for `login`.
 """
 
 import argparse
 import asyncio
 import logging
+from pathlib import Path
 
 from browser.exceptions import BrowserError
 from browser.manager import BrowserManager
-from config import load_browser_config
+from config import load_browser_config, load_credentials
 from logger import setup_logger
+from roblox.auth import DEFAULT_STATE_PATH, is_logged_in, login, save_login_state
+from roblox.exceptions import LoginError
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +69,43 @@ async def browser_flow() -> None:
         await asyncio.Event().wait()  # sleeps until interrupted
 
 
+async def login_flow() -> None:
+    """Log in to Roblox and persist the session state for future launches."""
+    credentials = load_credentials()
+    identity = credentials.username or credentials.email
+    if not identity or not credentials.password:
+        raise LoginError(
+            "Login needs an identity and a password: set ROBLOX_USERNAME "
+            "(or ROBLOX_EMAIL) and ROBLOX_PASSWORD in .env."
+        )
+    if not Path(DEFAULT_STATE_PATH).exists():
+        logger.info("No saved state found at %s; starting a fresh login.", DEFAULT_STATE_PATH)
+
+    config = load_browser_config()
+    async with BrowserManager(
+        headless=config.headless,
+        timeout_ms=config.timeout_ms,
+        browser_type=config.browser_type,
+    ) as manager:
+        # Resume from saved cookies when possible; Playwright ignores a
+        # missing file only if we don't pass it, hence the existence check.
+        storage_state = DEFAULT_STATE_PATH if Path(DEFAULT_STATE_PATH).exists() else None
+        if storage_state:
+            logger.info("Trying saved state from %s first.", storage_state)
+        session = await manager.new_session(storage_state=storage_state)
+
+        existing = await is_logged_in(session)
+        if existing is not None:
+            await save_login_state(session, DEFAULT_STATE_PATH)
+            print(f"Already logged in as {existing.username} (id {existing.user_id}).")
+            return
+
+        result = await login(session, identity, credentials.password)
+        await save_login_state(session, DEFAULT_STATE_PATH)
+        print(f"Logged in as {result.username} (id {result.user_id}).")
+        print(f"Session state saved to {DEFAULT_STATE_PATH}.")
+
+
 def main(argv: list[str] | None = None) -> int:
     setup_logger()
     parser = argparse.ArgumentParser(
@@ -78,6 +118,9 @@ def main(argv: list[str] | None = None) -> int:
     subparsers.add_parser(
         "browser", help="Open Roblox in a visible browser and keep it open until Ctrl+C."
     )
+    subparsers.add_parser(
+        "login", help="Log in with ROBLOX_USERNAME/EMAIL + ROBLOX_PASSWORD and save the session."
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -85,6 +128,8 @@ def main(argv: list[str] | None = None) -> int:
             asyncio.run(test_flow())
         elif args.command == "browser":
             asyncio.run(browser_flow())
+        elif args.command == "login":
+            asyncio.run(login_flow())
     except BrowserError as exc:
         logger.error("Browser test failed: %s", exc)
         return 1

@@ -5,7 +5,14 @@ import pytest
 from browser.exceptions import UnsupportedBrowserError
 from config import BrowserConfig, Credentials, load_browser_config, load_credentials
 
-_ENV_KEYS = ("BROWSER_TYPE", "BROWSER_HEADLESS", "BROWSER_TIMEOUT", "ROBLOX_EMAIL", "ROBLOX_PASSWORD")
+_ENV_KEYS = (
+    "BROWSER_TYPE",
+    "BROWSER_HEADLESS",
+    "BROWSER_TIMEOUT",
+    "ROBLOX_USERNAME",
+    "ROBLOX_EMAIL",
+    "ROBLOX_PASSWORD",
+)
 
 
 @pytest.fixture(autouse=True)
@@ -65,7 +72,7 @@ def test_invalid_headless_raises(monkeypatch):
 
 def test_credentials_are_optional_by_default():
     creds = load_credentials()
-    assert creds == Credentials(email="", password="")
+    assert creds == Credentials(username="", email="", password="")
     assert creds.is_complete is False
 
 
@@ -76,3 +83,16 @@ def test_credentials_are_read_with_the_correct_spelling(monkeypatch):
     assert creds.email == "user@example.com"
     assert creds.password == "secret"
     assert creds.is_complete is True
+
+
+def test_username_is_read_and_counts_as_identity(monkeypatch):
+    monkeypatch.setenv("ROBLOX_USERNAME", "player1")
+    monkeypatch.setenv("ROBLOX_PASSWORD", "secret")
+    creds = load_credentials()
+    assert creds.username == "player1"
+    assert creds.is_complete is True
+
+
+def test_password_without_identity_is_incomplete(monkeypatch):
+    monkeypatch.setenv("ROBLOX_PASSWORD", "secret")
+    assert load_credentials().is_complete is False
