@@ -1,53 +1,99 @@
+"""Entry point for the two supported commands:
 
+    python main.py test      # launch, navigate to Roblox, print the URL, shut down
+    python main.py browser   # open Roblox visibly and keep it open until Ctrl+C
+
+No signup or login automation lives here, and no Roblox credentials are
+required for either command.
+"""
+
+import argparse
 import asyncio
-import sys
+import logging
 
-from browser.session import open_browser
+from browser.exceptions import BrowserError
+from browser.manager import BrowserManager
+from config import load_browser_config
 from logger import setup_logger
 
+logger = logging.getLogger(__name__)
 
-async def main():
-    logger = setup_logger()
+ROBLOX_URL = "https://www.roblox.com/"
 
-    if len(sys.argv) < 2:
-        print("Usage: python main.py [test]")
-        return
 
-    command = sys.argv[1].lower()
+async def test_flow() -> None:
+    """Launch a browser, navigate to Roblox, print the URL, and shut down."""
+    config = load_browser_config()
+    logger.info(
+        "Starting browser test: type=%s headless=%s timeout=%sms",
+        config.browser_type,
+        config.headless,
+        config.timeout_ms,
+    )
 
-    if command != "test":
-        print(f"Unknown command: {command}")
-        return
-
-    playwright = None
-    browser = None
-
-    try:
-        logger.info("Starting browser test")
-
-        playwright, browser, page = await open_browser()
-
-        logger.info("Browser opened successfully")
-        logger.info("Current URL: %s", page.url)
-
+    async with BrowserManager(
+        headless=config.headless,
+        timeout_ms=config.timeout_ms,
+        browser_type=config.browser_type,
+    ) as manager:
+        session = await manager.new_session()
+        page = await session.navigate(ROBLOX_URL)
         print("Browser opened successfully!")
         print("Current page:", page.url)
 
-        await page.wait_for_timeout(5000)
+    logger.info("Browser test finished.")
 
-    except Exception:
-        logger.exception("Browser test failed")
-        print("Something went wrong. Check roblox_tool.log.")
 
-    finally:
-        if browser:
-            await browser.close()
+async def browser_flow() -> None:
+    """Open Roblox in a visible browser window and keep it open until Ctrl+C."""
+    config = load_browser_config()
+    logger.info(
+        "Opening browser: type=%s timeout=%sms (Ctrl+C to exit)",
+        config.browser_type,
+        config.timeout_ms,
+    )
 
-        if playwright:
-            await playwright.stop()
+    # The browser command is for interactive use, so it always runs with a
+    # visible window regardless of BROWSER_HEADLESS.
+    async with BrowserManager(
+        headless=False,
+        timeout_ms=config.timeout_ms,
+        browser_type=config.browser_type,
+    ) as manager:
+        session = await manager.new_session()
+        await session.navigate(ROBLOX_URL)
+        print("Browser is open. Press Ctrl+C to close it and exit.")
+        await asyncio.Event().wait()  # sleeps until interrupted
 
-        logger.info("Browser session ended")
+
+def main(argv: list[str] | None = None) -> int:
+    setup_logger()
+    parser = argparse.ArgumentParser(
+        description="Browser automation entry point (test and interactive modes)."
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers.add_parser(
+        "test", help="Launch a browser, navigate to Roblox, print the URL, and shut down."
+    )
+    subparsers.add_parser(
+        "browser", help="Open Roblox in a visible browser and keep it open until Ctrl+C."
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command == "test":
+            asyncio.run(test_flow())
+        elif args.command == "browser":
+            asyncio.run(browser_flow())
+    except BrowserError as exc:
+        logger.error("Browser test failed: %s", exc)
+        return 1
+    except KeyboardInterrupt:
+        print()
+        logger.info("Interrupted by user; shutdown complete.")
+        return 130
+    return 0
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    raise SystemExit(main())

@@ -1,31 +1,105 @@
+"""Configuration loading and validation.
+
+Settings are read from environment variables (a .env file is loaded
+automatically when present):
+
+    BROWSER_TYPE      chromium | firefox | webkit   (default: chromium)
+    BROWSER_HEADLESS  true/false                    (default: false)
+    BROWSER_TIMEOUT   navigation timeout in ms      (default: 30000)
+    ROBLOX_EMAIL      optional login email          (default: "")
+    ROBLOX_PASSWORD   optional login password       (default: "")
+
+Credentials are optional and kept separate from browser configuration:
+browser-only commands such as `python main.py test` and `python main.py
+browser` run without any Roblox email or password.
+"""
 
 import os
+from dataclasses import dataclass
+
+from browser.exceptions import UnsupportedBrowserError
 from dotenv import load_dotenv
 
+SUPPORTED_BROWSERS = ("chromium", "firefox", "webkit")
 
-def get_config():
-    """Load project configuration from environment variables."""
+_TRUE_VALUES = ("1", "true", "yes", "on")
+_FALSE_VALUES = ("0", "false", "no", "off")
 
+
+@dataclass(frozen=True)
+class BrowserConfig:
+    """How the browser should be launched and how long to wait for pages."""
+
+    browser_type: str = "chromium"
+    headless: bool = False
+    timeout_ms: int = 30000
+
+
+@dataclass(frozen=True)
+class Credentials:
+    """Optional Roblox credentials. Only needed for account/login flows."""
+
+    email: str = ""
+    password: str = ""
+
+    @property
+    def is_complete(self) -> bool:
+        return bool(self.email and self.password)
+
+
+def _env(key: str, default: str = "") -> str:
+    return os.environ.get(key, default).strip()
+
+
+def _env_bool(key: str, default: bool) -> bool:
+    raw = os.environ.get(key)
+    if raw is None or raw.strip() == "":
+        return default
+    value = raw.strip().lower()
+    if value in _TRUE_VALUES:
+        return True
+    if value in _FALSE_VALUES:
+        return False
+    raise ValueError(f"{key} must be a boolean ({'/'.join(_FALSE_VALUES + _TRUE_VALUES)}), got {raw!r}.")
+
+
+def _env_int(key: str, default: int) -> int:
+    raw = os.environ.get(key)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        raise ValueError(f"{key} must be an integer, got {raw!r}.") from None
+    if value <= 0:
+        raise ValueError(f"{key} must be a positive integer, got {value}.")
+    return value
+
+
+def load_browser_config() -> BrowserConfig:
+    """Load and validate browser configuration from the environment."""
     load_dotenv()
 
-    config = {
-        "email": os.getenv("ROBLOX_EMAIL"),
-        "password": os.getenv("ROBLOX_PASSWORD"),
-    }
-
-    missing = [
-        key for key, value in config.items()
-        if not value
-    ]
-
-    if missing:
-        raise ValueError(
-            f"Missing environment variables: {', '.join(missing)}"
+    browser_type = _env("BROWSER_TYPE", "chromium").lower()
+    if browser_type not in SUPPORTED_BROWSERS:
+        raise UnsupportedBrowserError(
+            f"BROWSER_TYPE {browser_type!r} is not supported. "
+            f"Supported types: {', '.join(SUPPORTED_BROWSERS)}."
         )
+    return BrowserConfig(
+        browser_type=browser_type,
+        headless=_env_bool("BROWSER_HEADLESS", False),
+        timeout_ms=_env_int("BROWSER_TIMEOUT", 30000),
+    )
 
-    return config
+
+def load_credentials() -> Credentials:
+    """Load optional Roblox credentials (ROBLOX_EMAIL / ROBLOX_PASSWORD)."""
+    load_dotenv()
+    return Credentials(email=_env("ROBLOX_EMAIL"), password=_env("ROBLOX_PASSWORD"))
 
 
 if __name__ == "__main__":
-    config = get_config()
+    load_browser_config()
+    load_credentials()
     print("Configuration loaded successfully.")

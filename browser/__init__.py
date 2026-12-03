@@ -1,4 +1,3 @@
-
 from .manager import BrowserManager
 from .session import Session
 
@@ -8,6 +7,7 @@ from .exceptions import (
     UnsupportedBrowserError,
     NavigationError,
     NavigationTimeoutError,
+    InvalidURLError,
     ContextClosedError,
 )
 
@@ -19,5 +19,6 @@ __all__ = [
     "UnsupportedBrowserError",
     "NavigationError",
     "NavigationTimeoutError",
+    "InvalidURLError",
     "ContextClosedError",
 ]
