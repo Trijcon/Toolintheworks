@@ -14,6 +14,7 @@ from .jobs import (
 )
 from .identities import Identity, IdentityRegistry
 from .proxies import ProxyEntry, ProxyPool, as_playwright
+from .redis_store import RedisJobStore
 from .store import JobStore
 from .worker import WorkerPool
 
@@ -32,6 +33,7 @@ __all__ = [
     "JobSpec",
     "retry_delay_s",
     "JobStore",
+    "RedisJobStore",
     "WorkerPool",
     "ProxyEntry",
     "ProxyPool",
