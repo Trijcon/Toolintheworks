@@ -2,6 +2,8 @@
 .env
 # Login state contains the .ROBLOSECURITY session cookie - treat like a password
 roblox_state*.json
+# Fleet identity cookie stores are session secrets too
+states/
 
 # Logs
 *.log

@@ -12,6 +12,7 @@ from .jobs import (
     JobSpec,
     retry_delay_s,
 )
+from .identities import Identity, IdentityRegistry
 from .proxies import ProxyEntry, ProxyPool, as_playwright
 from .store import JobStore
 from .worker import WorkerPool
@@ -35,4 +36,6 @@ __all__ = [
     "ProxyEntry",
     "ProxyPool",
     "as_playwright",
+    "Identity",
+    "IdentityRegistry",
 ]
