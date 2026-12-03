@@ -9,10 +9,11 @@ automatically when present):
     ROBLOX_USERNAME   optional login username       (default: "")
     ROBLOX_EMAIL      optional login email          (default: "")
     ROBLOX_PASSWORD   optional login password       (default: "")
+    TWOCAPTCHA_API_KEY optional 2Captcha key        (default: "")
 
 Credentials are optional and kept separate from browser configuration.
 Browser-only commands (`test`, `browser`) need none of them; `login` needs a
-username or email plus the password.
+username or email plus the password; captcha solving needs the API key.
 """
 
 import os
@@ -48,6 +49,17 @@ class Credentials:
     def is_complete(self) -> bool:
         """True when there is an identity (username or email) and a password."""
         return bool(self.password and (self.username or self.email))
+
+
+@dataclass(frozen=True)
+class ApiKeys:
+    """Optional third-party service keys."""
+
+    twocaptcha: str = ""
+
+    @property
+    def has_twocaptcha(self) -> bool:
+        return bool(self.twocaptcha)
 
 
 def _env(key: str, default: str = "") -> str:
@@ -108,6 +120,12 @@ def load_credentials() -> Credentials:
         email=_env("ROBLOX_EMAIL"),
         password=_env("ROBLOX_PASSWORD"),
     )
+
+
+def load_api_keys() -> ApiKeys:
+    """Load optional service keys (TWOCAPTCHA_API_KEY)."""
+    load_dotenv()
+    return ApiKeys(twocaptcha=_env("TWOCAPTCHA_API_KEY"))
 
 
 if __name__ == "__main__":
