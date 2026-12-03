@@ -27,14 +27,32 @@ AUTHENTICATED_API = "https://users.roblox.com/v1/users/authenticated"
 # Where the login state (cookies) is stored by the CLI flows.
 DEFAULT_STATE_PATH = "roblox_state.json"
 
-# Default selectors for the Roblox login page. They can be overridden per
-# call; verify them against the live site when the DOM changes.
+# Default selectors for the Roblox login page, verified against the live
+# site (2026-12). Roblox A/B-tests its login page, so interactive elements
+# are lists of candidates tried in order - the first match wins.
+# Field error text renders in field-description elements (e.g.
+# #login-password-description, class content-system-alert) with non-empty
+# text; they exist in the DOM even without an error, so the text is what
+# counts as a signal.
 DEFAULT_SELECTORS = {
     "username_input": "#login-username",
     "password_input": "#login-password",
-    "submit_button": "#login-button",
-    "error_message": "#login-form .form-error-message",
-    "captcha_challenge": 'iframe[src*="arkoselabs"]',
+    "submit_button": [
+        '#login-form button[type="submit"]',
+        "#login-form button",
+        'button[type="submit"]:has-text("Sign in")',
+        "#login-button",
+    ],
+    "error_message": [
+        "#login-password-description",
+        "#login-username-description",
+        ".content-system-alert",
+    ],
+    "captcha_challenge": [
+        'iframe[src*="arkoselabs"]',
+        'iframe[title*="FunCaptcha"]',
+        'iframe[title*="challenge"]',
+    ],
 }
 
 _POLL_INTERVAL_S = 1.0
@@ -81,7 +99,7 @@ async def login(
     """Fill and submit the login form, then wait for a settled outcome.
 
     Raises:
-        InvalidCredentialsError: Roblox displayed its credentials error.
+        InvalidCredentialsError: Roblox displayed a credentials error.
         LoginBlockedError: Roblox presented a captcha challenge; automated
             login needs the captcha module (2Captcha) to solve it.
         LoginError: no outcome was detected within ``timeout_ms``.
@@ -95,7 +113,7 @@ async def login(
     await session.navigate(LOGIN_URL, page=target)
     await target.fill(sel["username_input"], username)
     await target.fill(sel["password_input"], password)
-    await target.click(sel["submit_button"])
+    await _submit(target, sel["submit_button"])
     logger.info("Login form submitted; waiting for an outcome.")
 
     loop = asyncio.get_running_loop()
@@ -106,10 +124,11 @@ async def login(
             logger.info("Login succeeded for %s (id %s).", current.username, current.user_id)
             return current
 
-        if await target.query_selector(sel["error_message"]) is not None:
-            raise InvalidCredentialsError("Roblox rejected the supplied credentials.")
+        error_text = await _first_alert_text(target, sel["error_message"])
+        if error_text:
+            raise InvalidCredentialsError(f"Roblox rejected the credentials: {error_text}")
 
-        if await target.query_selector(sel["captcha_challenge"]) is not None:
+        if await _any_match(target, sel["captcha_challenge"]) is not None:
             raise LoginBlockedError(
                 "Roblox presented a captcha challenge; "
                 "automated login needs the captcha module."
@@ -120,6 +139,50 @@ async def login(
                 f"No login outcome within {timeout_ms}ms (still on {target.url})."
             )
         await asyncio.sleep(poll_interval_s)
+
+
+async def _submit(page, spec) -> None:
+    """Click the first matching submit candidate; fall back to Enter."""
+    if isinstance(spec, str):
+        spec = [spec]
+    for selector in spec:
+        element = await page.query_selector(selector)
+        if element is not None:
+            await element.click()
+            return
+    # The button was not found in any rendering; the form also submits when
+    # Enter is pressed inside the password field.
+    logger.debug("No submit button matched; pressing Enter instead.")
+    await page.press(DEFAULT_SELECTORS["password_input"], "Enter")
+
+
+async def _any_match(page, spec):
+    """Return the first element matching any candidate selector, else None."""
+    if isinstance(spec, str):
+        spec = [spec]
+    for selector in spec:
+        element = await page.query_selector(selector)
+        if element is not None:
+            return element
+    return None
+
+
+async def _first_alert_text(page, spec) -> str:
+    """Non-empty text of the first alert element, or '' when all are blank.
+
+    The alert elements are always present in the DOM; only their text marks
+    an actual error.
+    """
+    if isinstance(spec, str):
+        spec = [spec]
+    for selector in spec:
+        element = await page.query_selector(selector)
+        if element is None:
+            continue
+        text = ((await element.text_content()) or "").strip()
+        if text:
+            return text
+    return ""
 
 
 async def save_login_state(session: Session, path: str = DEFAULT_STATE_PATH) -> dict:

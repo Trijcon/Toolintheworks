@@ -49,6 +49,7 @@ class FakePage:
         self.goto_error: Exception | None = None
         self.fill_calls: list[tuple[str, str]] = []
         self.click_calls: list[str] = []
+        self.press_calls: list[tuple[str, str]] = []
         # Selector -> FakeElement or None; lets tests script query_selector.
         self.elements: dict[str, "FakeElement | None"] = {}
 
@@ -69,8 +70,15 @@ class FakePage:
     async def click(self, selector: str) -> None:
         self.click_calls.append(selector)
 
+    async def press(self, selector: str, key: str) -> None:
+        self.press_calls.append((selector, key))
+
     async def query_selector(self, selector: str):
         return self.elements.get(selector)
+
+    async def query_selector_all(self, selector: str) -> list:
+        element = self.elements.get(selector)
+        return [element] if element is not None else []
 
     async def close(self) -> None:
         self.is_open = False
@@ -79,9 +87,13 @@ class FakePage:
 class FakeElement:
     def __init__(self, text: str = ""):
         self.text = text
+        self.clicked = False
 
     async def text_content(self) -> str:
         return self.text
+
+    async def click(self) -> None:
+        self.clicked = True
 
 
 class FakeContext:

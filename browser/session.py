@@ -140,7 +140,7 @@ class Session:
         ``storage_state=`` to resume an authenticated session. It contains
         session cookies - treat any file it is saved to as a secret.
         """
-        return await self._context.storage_state(path=path)
+        return await self.context.storage_state(path=path)
 
 
 def _validate_url(url: str) -> None:

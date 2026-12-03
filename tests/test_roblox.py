@@ -45,23 +45,49 @@ def test_is_logged_in_returns_none_when_payload_has_no_id():
 def test_login_success_flow():
     session, context = make_session()
     context.request.response = FakeAPIResponse(200, {"id": 42, "name": "player"})
-    result = asyncio.run(login(session, "my_user", "secret", poll_interval_s=0.0))
+    page = asyncio.run(session.new_page())
+    # Seed the submit button so the click path (not the Enter fallback) runs.
+    first_submit = DEFAULT_SELECTORS["submit_button"][0]
+    page.elements[first_submit] = FakeElement()
+    result = asyncio.run(
+        login(session, "my_user", "secret", page=page, poll_interval_s=0.0)
+    )
     assert result == LoginResult(user_id=42, username="player")
 
-    page = session.pages[0]
     assert page.goto_calls == [("https://www.roblox.com/login", "domcontentloaded")]
     assert page.fill_calls == [
         (DEFAULT_SELECTORS["username_input"], "my_user"),
         (DEFAULT_SELECTORS["password_input"], "secret"),
     ]
-    assert page.click_calls == [DEFAULT_SELECTORS["submit_button"]]
+    assert page.elements[first_submit].clicked is True
+    assert page.press_calls == []  # no Enter fallback needed
     assert page.is_open  # the page stays open after login
+
+
+def test_login_submits_via_enter_when_no_button_matches():
+    session, context = make_session()
+    context.request.response = FakeAPIResponse(200, {"id": 1, "name": "a"})
+    asyncio.run(login(session, "u", "p", poll_interval_s=0.0))
+    page = session.pages[0]
+    assert page.press_calls == [(DEFAULT_SELECTORS["password_input"], "Enter")]
+    assert all(not el.clicked for el in page.elements.values())
+
+
+def test_login_error_elements_with_empty_text_are_not_errors():
+    # The alert elements exist even without an error; only text counts.
+    session, context = make_session()
+    context.request.response = FakeAPIResponse(401)
+    page = asyncio.run(session.new_page())
+    page.elements[DEFAULT_SELECTORS["error_message"][0]] = FakeElement("")  # empty
+    with pytest.raises(LoginError):  # keeps polling until timeout
+        asyncio.run(login(session, "u", "p", timeout_ms=60, poll_interval_s=0.01))
 
 
 def test_login_success_with_custom_selectors_and_existing_page():
     session, context = make_session()
     context.request.response = FakeAPIResponse(200, {"id": 1, "name": "a"})
     page = asyncio.run(session.new_page())
+    page.elements["#go"] = FakeElement()
     result = asyncio.run(
         login(
             session,
@@ -74,7 +100,7 @@ def test_login_success_with_custom_selectors_and_existing_page():
     )
     assert result.user_id == 1
     assert page.fill_calls == [("#user", "u"), ("#pass", "p")]
-    assert page.click_calls == ["#go"]
+    assert page.elements["#go"].clicked is True
     assert len(session.pages) == 1  # no extra page was created
 
 
@@ -82,18 +108,19 @@ def test_login_rejects_invalid_credentials():
     session, context = make_session()
     context.request.response = FakeAPIResponse(401)
     page = asyncio.run(session.new_page())
-    page.elements[DEFAULT_SELECTORS["error_message"]] = FakeElement(
-        "Incorrect username or password"
+    page.elements[DEFAULT_SELECTORS["error_message"][0]] = FakeElement(
+        "Incorrect username or password."
     )
-    with pytest.raises(InvalidCredentialsError):
+    with pytest.raises(InvalidCredentialsError) as excinfo:
         asyncio.run(login(session, "u", "p", page=page, poll_interval_s=0.0))
+    assert "Incorrect username or password." in str(excinfo.value)
 
 
 def test_login_reports_captcha_challenge():
     session, context = make_session()
     context.request.response = FakeAPIResponse(401)
     page = asyncio.run(session.new_page())
-    page.elements[DEFAULT_SELECTORS["captcha_challenge"]] = FakeElement()
+    page.elements[DEFAULT_SELECTORS["captcha_challenge"][0]] = FakeElement()
     with pytest.raises(LoginBlockedError):
         asyncio.run(login(session, "u", "p", page=page, poll_interval_s=0.0))
 

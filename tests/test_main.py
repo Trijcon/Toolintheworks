@@ -22,8 +22,9 @@ def clean_credentials_env(monkeypatch):
 def test_flows_exist_and_signup_automation_is_removed():
     assert callable(main.test_flow)
     assert callable(main.browser_flow)
+    assert callable(main.login_flow)  # login is a supported command
     assert callable(main.main)
-    for removed in ("create_account", "login"):
+    for removed in ("create_account", "signup_flow"):  # no signup automation
         assert not hasattr(main, removed)
 
 
@@ -83,7 +84,9 @@ def test_login_command_fresh_login_saves_state(fake_playwright, monkeypatch, tmp
     context = browser.contexts[0]
     page = context.pages[0]
     assert ("#login-username", "tester") in page.fill_calls
-    assert "#login-button" in page.click_calls
+    # No submit button element was seeded in the fake, so the flow used the
+    # Enter fallback - exactly the path a real A/B rendering can force.
+    assert ("#login-password", "Enter") in page.press_calls
     assert context.storage_state_paths == [str(state_path)]
     assert fake_playwright.playwright.stop_calls == 1
 
@@ -101,6 +104,6 @@ def test_login_command_resumes_saved_session(fake_playwright, monkeypatch, tmp_p
 
     assert exit_code == 0
     context = fake_playwright.playwright.chromium.launched[0].contexts[0]
-    # The saved cookies already authenticate: no form was filled.
-    assert context.pages[0].fill_calls == []
+    # The saved cookies already authenticate: no page, no form, state re-saved.
+    assert context.pages == []
     assert context.storage_state_paths == [str(state_path)]
