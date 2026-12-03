@@ -1,6 +1,6 @@
-"""Fleet package: job ledger and async worker pool for automation at scale."""
+"""Fleet package: job ledger, worker pool, and proxy management."""
 
-from .exceptions import FleetError, StoreError, UnknownJobKindError
+from .exceptions import FleetError, NoProxyAvailableError, StoreError, UnknownJobKindError
 from .jobs import (
     STATUS_DONE,
     STATUS_EXHAUSTED,
@@ -12,11 +12,13 @@ from .jobs import (
     JobSpec,
     retry_delay_s,
 )
+from .proxies import ProxyEntry, ProxyPool, as_playwright
 from .store import JobStore
 from .worker import WorkerPool
 
 __all__ = [
     "FleetError",
+    "NoProxyAvailableError",
     "StoreError",
     "UnknownJobKindError",
     "STATUS_DONE",
@@ -30,4 +32,7 @@ __all__ = [
     "retry_delay_s",
     "JobStore",
     "WorkerPool",
+    "ProxyEntry",
+    "ProxyPool",
+    "as_playwright",
 ]

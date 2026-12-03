@@ -17,3 +17,7 @@ class UnknownJobKindError(FleetError):
 
 class StoreError(FleetError):
     """The job store could not be opened or updated."""
+
+
+class NoProxyAvailableError(FleetError):
+    """Every proxy in the pool is marked dead (or the pool is empty)."""
