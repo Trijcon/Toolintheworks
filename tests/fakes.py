@@ -50,6 +50,9 @@ class FakePage:
         self.fill_calls: list[tuple[str, str]] = []
         self.click_calls: list[str] = []
         self.press_calls: list[tuple[str, str]] = []
+        self.evaluate_calls: list[tuple[str, object]] = []
+        # Return value for evaluate() calls (scripts are not executed in fakes).
+        self.evaluate_return: object = False
         # Selector -> FakeElement or None; lets tests script query_selector.
         self.elements: dict[str, "FakeElement | None"] = {}
 
@@ -72,6 +75,10 @@ class FakePage:
 
     async def press(self, selector: str, key: str) -> None:
         self.press_calls.append((selector, key))
+
+    async def evaluate(self, script: str, arg: object | None = None):
+        self.evaluate_calls.append((script, arg))
+        return self.evaluate_return
 
     async def query_selector(self, selector: str):
         return self.elements.get(selector)

@@ -95,13 +95,22 @@ async def login(
     selectors: dict | None = None,
     timeout_ms: int = 20000,
     poll_interval_s: float = _POLL_INTERVAL_S,
+    captcha_token_provider=None,
 ) -> LoginResult:
     """Fill and submit the login form, then wait for a settled outcome.
 
+    Args:
+        captcha_token_provider: Optional async callable returning a solved
+            captcha token (e.g. from the 2Captcha client). When a challenge
+            appears and a provider is given, the token is solved and
+            delivered to the page; without one, a challenge raises
+            LoginBlockedError.
+
     Raises:
         InvalidCredentialsError: Roblox displayed a credentials error.
-        LoginBlockedError: Roblox presented a captcha challenge; automated
-            login needs the captcha module (2Captcha) to solve it.
+        LoginBlockedError: Roblox presented a captcha challenge and no
+            provider is set - or the provider's token had no delivery point
+            on the page.
         LoginError: no outcome was detected within ``timeout_ms``.
     """
     if not username or not password:
@@ -118,6 +127,7 @@ async def login(
 
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_ms / 1000
+    delivered_captcha = False
     while True:
         current = await is_logged_in(session)
         if current is not None:
@@ -129,16 +139,61 @@ async def login(
             raise InvalidCredentialsError(f"Roblox rejected the credentials: {error_text}")
 
         if await _any_match(target, sel["captcha_challenge"]) is not None:
-            raise LoginBlockedError(
-                "Roblox presented a captcha challenge; "
-                "automated login needs the captcha module."
-            )
+            if captcha_token_provider is None:
+                raise LoginBlockedError(
+                    "Roblox presented a captcha challenge; "
+                    "automated login needs the captcha module."
+                )
+            if delivered_captcha:
+                raise LoginBlockedError(
+                    "A captcha challenge reappeared even after a token was delivered."
+                )
+            logger.info("Captcha challenge detected; requesting a token from the solver.")
+            token = await captcha_token_provider()
+            if not await _deliver_captcha_token(target, token):
+                raise LoginBlockedError(
+                    "Solver produced a token, but no known token delivery point "
+                    "exists on the page; cannot hand the token to Roblox."
+                )
+            logger.info("Captcha token delivered; continuing to poll for the outcome.")
+            delivered_captcha = True
+            if loop.time() >= deadline:
+                raise LoginError(
+                    f"No login outcome within {timeout_ms}ms (still on {target.url})."
+                )
+            await asyncio.sleep(poll_interval_s)
+            continue
 
         if loop.time() >= deadline:
             raise LoginError(
                 f"No login outcome within {timeout_ms}ms (still on {target.url})."
             )
         await asyncio.sleep(poll_interval_s)
+
+
+async def _deliver_captcha_token(page, token: str) -> bool:
+    """Deliver a solved Arkose token to the page, if a delivery point exists.
+
+    STANDARD DELIVERY POINTS, probed in order: the page's Arkose enforcement
+    callback, then the conventional hidden token inputs. LIVE STATUS: the
+    exact point Roblox uses can only be observed during a real challenge,
+    which needs valid credentials (see session notes) - so treat this as
+    best-effort until verified live.
+    """
+    return bool(
+        await page.evaluate(
+            """(token) => {
+                if (typeof window.__arkose_enforcement_callback === 'function') {
+                    window.__arkose_enforcement_callback({token});
+                    return 'callback';
+                }
+                const input = document.querySelector('input[name="arkoseToken"], input[name="fc-token"]');
+                if (input) { input.value = token; return 'input'; }
+                return null;
+            }""",
+            token,
+        )
+    )
 
 
 async def _submit(page, spec) -> None:

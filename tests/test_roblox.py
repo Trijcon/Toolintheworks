@@ -125,6 +125,60 @@ def test_login_reports_captcha_challenge():
         asyncio.run(login(session, "u", "p", page=page, poll_interval_s=0.0))
 
 
+def test_login_solves_and_delivers_captcha_then_succeeds():
+    session, context = make_session()
+    # First authenticated check: 401. After the token is delivered: 200.
+    context.request.script = [FakeAPIResponse(401), FakeAPIResponse(200, {"id": 3, "name": "c"})]
+    page = asyncio.run(session.new_page())
+    page.elements[DEFAULT_SELECTORS["captcha_challenge"][0]] = FakeElement()
+    page.evaluate_return = "callback"  # the page accepted the token
+    solved = {"called": 0}
+
+    async def provider() -> str:
+        solved["called"] += 1
+        return "tok-123"
+
+    result = asyncio.run(
+        login(session, "u", "p", page=page, poll_interval_s=0.0, captcha_token_provider=provider)
+    )
+    assert result.user_id == 3
+    assert solved["called"] == 1
+    assert page.evaluate_calls, "token delivery must run on the page"
+    assert page.evaluate_calls[0][1] == "tok-123"
+
+
+def test_login_captcha_token_without_delivery_point_raises():
+    session, context = make_session()
+    context.request.response = FakeAPIResponse(401)
+    page = asyncio.run(session.new_page())
+    page.elements[DEFAULT_SELECTORS["captcha_challenge"][0]] = FakeElement()
+    page.evaluate_return = None  # no delivery point found on the page
+
+    async def provider() -> str:
+        return "tok-123"
+
+    with pytest.raises(LoginBlockedError, match="no known token delivery point"):
+        asyncio.run(
+            login(session, "u", "p", page=page, poll_interval_s=0.0, captcha_token_provider=provider)
+        )
+
+
+def test_login_captcha_challenge_reappearing_raises():
+    session, context = make_session()
+    context.request.response = FakeAPIResponse(401)
+    page = asyncio.run(session.new_page())
+    page.elements[DEFAULT_SELECTORS["captcha_challenge"][0]] = FakeElement()
+    page.evaluate_return = "input"  # delivered, but the challenge stays up
+
+    async def provider() -> str:
+        return "tok-123"
+
+    with pytest.raises(LoginBlockedError, match="reappeared"):
+        asyncio.run(
+            login(session, "u", "p", page=page, poll_interval_s=0.0, captcha_token_provider=provider)
+        )
+
+
 def test_login_times_out_without_any_signal():
     session, context = make_session()
     context.request.response = FakeAPIResponse(401)
