@@ -129,6 +129,8 @@ run anywhere.
 
 - `.env` is chmod 600 and gitignored - it holds your Capzy key and proxy
   credentials
-- `app.db` / `states/` hold account credentials - also gitignored
+- `app.db` / `states/` hold account credentials - also gitignored, as is
+  the `accounts*.json` export (it contains passwords with
+  `--include-secrets`)
 - Queue URLs with a password are masked in logs and errors
 - Keep the VPS patched; nothing else listens externally by default

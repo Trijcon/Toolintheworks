@@ -55,3 +55,5 @@ osinput_v2.log
 
 # Signup debug screenshots (may show account details)
 signup_*.png
+# Account exports (passwords when exported with --include-secrets)
+accounts*.json
