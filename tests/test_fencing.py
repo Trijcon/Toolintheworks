@@ -82,7 +82,8 @@ def test_pool_discards_completion_after_lease_theft(store):
         pool_task = asyncio.create_task(pool.run_forever())
         await asyncio.sleep(steal_at["t"])  # mid-run: thief takes the job
         store._conn.execute(
-            "UPDATE jobs SET worker_id = 'thief', lease_expires_at = ? WHERE id = 1",
+            "UPDATE jobs SET worker_id = 'thief', fence = 'thief-fence', "
+            "lease_expires_at = ? WHERE id = 1",
             (time.time() + 60,),
         )
         store._conn.commit()
@@ -113,7 +114,8 @@ def test_new_owner_can_claim_after_lease_expiry(store):
         await asyncio.sleep(0.5)
         # steal mid-run (simulating a lease takeover by another worker)
         store._conn.execute(
-            "UPDATE jobs SET worker_id = 'thief', lease_expires_at = ? WHERE id = 1",
+            "UPDATE jobs SET worker_id = 'thief', fence = 'thief-fence', "
+            "lease_expires_at = ? WHERE id = 1",
             (time.time() - 1,),  # expired lease under 'thief'
         )
         store._conn.commit()

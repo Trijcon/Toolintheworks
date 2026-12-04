@@ -156,7 +156,9 @@ class WorkerPool:
         if handler is None:
             error = f"no handler registered for kind {job.kind!r}"
             logger.error("Job %d: %s", job.id, error)
-            await self._st(self.store.mark_failed, job.id, error, self.worker_id)
+            await self._st(
+                self.store.mark_failed, job.id, error, self.worker_id, job.fence
+            )
             return
 
         # payload validation (Tool declarations)
@@ -170,6 +172,7 @@ class WorkerPool:
                         job.id,
                         f"invalid payload: {error_text}",
                         self.worker_id,
+                        job.fence,
                     )
                     logger.error("Job %d: invalid payload - %s", job.id, error_text)
                     return
@@ -205,7 +208,7 @@ class WorkerPool:
         while True:
             await asyncio.sleep(self.heartbeat_interval_s)
             renewed = await self._st(
-                self.store.renew_lease, job.id, self.worker_id, self.lease_s
+                self.store.renew_lease, job.id, job.fence, self.lease_s
             )
             if not renewed:
                 lease_lost.set()
@@ -226,7 +229,7 @@ class WorkerPool:
         else:
             try:
                 applied = await self._st(
-                    self.store.mark_done, job.id, result, self.worker_id
+                    self.store.mark_done, job.id, result, self.worker_id, job.fence
                 )
             except (TypeError, ValueError) as exc:
                 # A result the ledger cannot store counts as a failed
@@ -252,9 +255,13 @@ class WorkerPool:
         if job.attempts >= job.max_attempts:
             logger.warning("Job %d (%s) exhausted after %d attempts: %s",
                            job.id, job.kind, job.attempts, error)
-            await self._st(self.store.mark_exhausted, job.id, error, self.worker_id)
+            await self._st(
+                self.store.mark_exhausted, job.id, error, self.worker_id, job.fence
+            )
             return
         delay = retry_delay_s(job.attempts, self.backoff_base_s)
         logger.warning("Job %d (%s) attempt %d/%d failed: %s (retry in %.1fs)",
                        job.id, job.kind, job.attempts, job.max_attempts, error, delay)
-        await self._st(self.store.mark_retry, job.id, error, delay, self.worker_id)
+        await self._st(
+            self.store.mark_retry, job.id, error, delay, self.worker_id, job.fence
+        )

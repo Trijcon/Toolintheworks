@@ -1,6 +1,7 @@
 """Tests for job leases: claims, renewal, reaping, migration, heartbeat."""
 
 import asyncio
+import json
 import sqlite3
 import time
 
@@ -30,21 +31,22 @@ def test_claim_records_lease_and_worker(store):
 
 def test_renew_by_owner_extends(store):
     job_id = store.enqueue(JobSpec(kind="a"))
-    store.claim_next(worker_id="w-1", lease_s=10)
-    assert store.renew_lease(job_id, "w-1", 500) is True
+    job = store.claim_next(worker_id="w-1", lease_s=10)
+    assert store.renew_lease(job_id, job.fence, 500) is True
     row = store.get_job(job_id)
     assert row["lease_expires_at"] > time.time() + 400
 
 
-def test_renew_by_wrong_worker_fails(store):
+def test_renew_by_wrong_fence_fails(store):
     job_id = store.enqueue(JobSpec(kind="a"))
-    store.claim_next(worker_id="w-1", lease_s=10)
-    assert store.renew_lease(job_id, "w-2", 500) is False
+    job = store.claim_next(worker_id="w-1", lease_s=10)
+    # same-pool reclaim generates a NEW fence: the old token must be refused
+    assert store.renew_lease(job_id, "stale-fence-token", 500) is False
 
 
 def test_renew_non_running_job_fails(store):
     job_id = store.enqueue(JobSpec(kind="a"))
-    assert store.renew_lease(job_id, "w-1", 500) is False  # still queued
+    assert store.renew_lease(job_id, "any-fence", 500) is False  # still queued
 
 
 def test_reap_expired_requeues_only_expired(store):
@@ -166,6 +168,31 @@ def test_run_forever_processes_jobs_and_survives_idle(store):
 
     counts = asyncio.run(run())
     assert counts["done"] == 1
+
+
+# -- per-claim fencing tokens ------------------------------------------------
+
+
+def test_same_pool_reclaim_invalidates_old_fence(store):
+    """The helper scenario: pool w1 loses a job, another owner completes it,
+    lease expires, and the SAME pool reclaims it. The old attempt's
+    completion must not overwrite the new claim's result."""
+    job_id = store.enqueue(JobSpec(kind="a"))
+    old_claim = store.claim_next(worker_id="pool-w1", lease_s=60)
+    old_fence = old_claim.fence
+
+    # lease lost -> requeued -> same pool claims it again (new fence)
+    assert store.requeue_running() == 1
+    new_claim = store.claim_next(worker_id="pool-w1", lease_s=60)
+    assert new_claim.fence != old_fence
+
+    # the STALE attempt tries to record its completion with the old fence
+    assert store.mark_done(job_id, {"stale": True}, worker_id="pool-w1", fence=old_fence) is False
+    assert store.get_job(job_id)["status"] == "running"  # untouched
+
+    # the new fence applies cleanly
+    assert store.mark_done(job_id, {"fresh": True}, worker_id="pool-w1", fence=new_claim.fence) is True
+    assert json.loads(store.get_job(job_id)["result"]) == {"fresh": True}
 
 
 # -- environment routing ----------------------------------------------------

@@ -12,6 +12,7 @@ replaces this file for multi-process/multi-machine deployments.
 import json
 import sqlite3
 import threading
+import uuid
 
 from .exceptions import StoreError
 from .jobs import (
@@ -43,7 +44,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     finished_at REAL,
     lease_expires_at REAL,
     worker_id TEXT,
-    runs_on TEXT
+    runs_on TEXT,
+    fence TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs (status);
 """
@@ -75,6 +77,7 @@ class JobStore:
                 ("lease_expires_at", "REAL"),
                 ("worker_id", "TEXT"),
                 ("runs_on", "TEXT"),
+                ("fence", "TEXT"),
             ):
                 if col not in columns:
                     self._conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
@@ -111,9 +114,10 @@ class JobStore:
         reaper can detect and requeue jobs abandoned by dead workers.
         """
         ts = now()
+        fence = uuid.uuid4().hex[:16]
         cur = self._conn.execute(
             "UPDATE jobs SET status = ?, attempts = attempts + 1, started_at = ?, "
-            "worker_id = ?, lease_expires_at = ? "
+            "worker_id = ?, lease_expires_at = ?, fence = ? "
             "WHERE id = ("
             "  SELECT id FROM jobs"
             "  WHERE status = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?)"
@@ -121,7 +125,7 @@ class JobStore:
             "  ORDER BY id LIMIT 1"
             ") "
             "RETURNING id, kind, payload, attempts, max_attempts, timeout_s",
-            (STATUS_RUNNING, ts, worker_id, ts + lease_s, STATUS_QUEUED, ts, env),
+            (STATUS_RUNNING, ts, worker_id, ts + lease_s, fence, STATUS_QUEUED, ts, env),
         )
         row = cur.fetchone()
         self._conn.commit()
@@ -135,15 +139,16 @@ class JobStore:
             attempts=row["attempts"],
             max_attempts=row["max_attempts"],
             timeout_s=row["timeout_s"],
+            fence=fence,
         )
 
     @_locked
-    def renew_lease(self, job_id: int, worker_id: str, lease_s: float) -> bool:
-        """Extend the lease on a running job; False when lost or not ours."""
+    def renew_lease(self, job_id: int, fence: str, lease_s: float) -> bool:
+        """Extend the lease on a running job; False when lost or fenced out."""
         cur = self._conn.execute(
             "UPDATE jobs SET lease_expires_at = ? "
-            "WHERE id = ? AND worker_id = ? AND status = ?",
-            (now() + lease_s, job_id, worker_id, STATUS_RUNNING),
+            "WHERE id = ? AND fence = ? AND status = ?",
+            (now() + lease_s, job_id, fence, STATUS_RUNNING),
         )
         self._conn.commit()
         return cur.rowcount > 0
@@ -160,10 +165,17 @@ class JobStore:
         return cur.rowcount
 
     @_locked
-    def mark_done(self, job_id: int, result, worker_id: str | None = None) -> bool:
-        """Mark done. When ``worker_id`` is given, only applies if that
-        worker still owns the running job (lease fencing)."""
-        if worker_id:
+    def mark_done(self, job_id: int, result, worker_id: str | None = None, fence: str | None = None) -> bool:
+        """Mark done. When ``fence`` is given, it is the sole ownership
+        credential (a new claim generates a new fence, so stale attempts
+        are refused)."""
+        if fence:
+            cur = self._conn.execute(
+                "UPDATE jobs SET status = ?, result = ?, finished_at = ? "
+                "WHERE id = ? AND fence = ? AND status = ?",
+                (STATUS_DONE, json.dumps(result), now(), job_id, fence, STATUS_RUNNING),
+            )
+        elif worker_id:
             cur = self._conn.execute(
                 "UPDATE jobs SET status = ?, result = ?, finished_at = ? "
                 "WHERE id = ? AND worker_id = ? AND status = ?",
@@ -178,13 +190,19 @@ class JobStore:
         return cur.rowcount > 0
 
     @_locked
-    def mark_retry(self, job_id: int, error: str, delay_s: float, worker_id: str | None = None) -> bool:
+    def mark_retry(self, job_id: int, error: str, delay_s: float, worker_id: str | None = None, fence: str | None = None) -> bool:
         """Return a failed attempt to the queue after ``delay_s`` seconds.
         When ``worker_id`` is given, only applies if that worker still owns
         the running job (lease fencing) - a stale worker cannot requeue a
         job another worker has reclaimed."""
         next_at = now() + max(delay_s, 0.0)
-        if worker_id:
+        if fence:
+            cur = self._conn.execute(
+                "UPDATE jobs SET status = ?, last_error = ?, next_attempt_at = ?, started_at = NULL "
+                "WHERE id = ? AND fence = ? AND status = ?",
+                (STATUS_QUEUED, error, next_at, job_id, fence, STATUS_RUNNING),
+            )
+        elif worker_id:
             cur = self._conn.execute(
                 "UPDATE jobs SET status = ?, last_error = ?, next_attempt_at = ?, started_at = NULL "
                 "WHERE id = ? AND worker_id = ? AND status = ?",
@@ -193,15 +211,21 @@ class JobStore:
         else:
             cur = self._conn.execute(
                 "UPDATE jobs SET status = ?, last_error = ?, next_attempt_at = ?, started_at = NULL "
-                "WHERE id = ?",
+                "WHERE id = ? AND (fence IS NULL OR fence = '')",
                 (STATUS_QUEUED, error, next_at, job_id),
             )
         self._conn.commit()
         return cur.rowcount > 0
 
     @_locked
-    def mark_exhausted(self, job_id: int, error: str, worker_id: str | None = None) -> bool:
-        if worker_id:
+    def mark_exhausted(self, job_id: int, error: str, worker_id: str | None = None, fence: str | None = None) -> bool:
+        if fence:
+            cur = self._conn.execute(
+                "UPDATE jobs SET status = ?, last_error = ?, finished_at = ? "
+                "WHERE id = ? AND fence = ? AND status = ?",
+                (STATUS_EXHAUSTED, error, now(), job_id, fence, STATUS_RUNNING),
+            )
+        elif worker_id:
             cur = self._conn.execute(
                 "UPDATE jobs SET status = ?, last_error = ?, finished_at = ? "
                 "WHERE id = ? AND worker_id = ? AND status = ?",
@@ -209,16 +233,23 @@ class JobStore:
             )
         else:
             cur = self._conn.execute(
-                "UPDATE jobs SET status = ?, last_error = ?, finished_at = ? WHERE id = ?",
+                "UPDATE jobs SET status = ?, last_error = ?, finished_at = ? "
+                "WHERE id = ? AND (fence IS NULL OR fence = '')",
                 (STATUS_EXHAUSTED, error, now(), job_id),
             )
         self._conn.commit()
         return cur.rowcount > 0
 
     @_locked
-    def mark_failed(self, job_id: int, error: str, worker_id: str | None = None) -> bool:
+    def mark_failed(self, job_id: int, error: str, worker_id: str | None = None, fence: str | None = None) -> bool:
         """Permanent failure (unknown kind, unusable payload): no retries."""
-        if worker_id:
+        if fence:
+            cur = self._conn.execute(
+                "UPDATE jobs SET status = ?, last_error = ?, finished_at = ? "
+                "WHERE id = ? AND fence = ? AND status = ?",
+                (STATUS_FAILED, error, now(), job_id, fence, STATUS_RUNNING),
+            )
+        elif worker_id:
             cur = self._conn.execute(
                 "UPDATE jobs SET status = ?, last_error = ?, finished_at = ? "
                 "WHERE id = ? AND worker_id = ? AND status = ?",
@@ -226,7 +257,8 @@ class JobStore:
             )
         else:
             cur = self._conn.execute(
-                "UPDATE jobs SET status = ?, last_error = ?, finished_at = ? WHERE id = ?",
+                "UPDATE jobs SET status = ?, last_error = ?, finished_at = ? "
+                "WHERE id = ? AND (fence IS NULL OR fence = '')",
                 (STATUS_FAILED, error, now(), job_id),
             )
         self._conn.commit()

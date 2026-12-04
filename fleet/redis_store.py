@@ -19,6 +19,7 @@ distributed operation.
 
 import asyncio
 import json
+import uuid
 import time
 
 from .exceptions import StoreError
@@ -90,7 +91,7 @@ RETRY_LUA = """
 local blob = redis.call('GET', KEYS[1] .. 'job:' .. ARGV[2])
 if not blob then return 0 end
 local job = cjson.decode(blob)
-if ARGV[5] ~= '' and job['worker_id'] ~= ARGV[5] then return -1 end
+if ARGV[5] ~= '' and job['fence'] ~= ARGV[5] then return -1 end
 job['status'] = 'queued'
 job['last_error'] = ARGV[3]
 job['next_attempt_at'] = tonumber(ARGV[4])
@@ -107,7 +108,7 @@ FINISH_LUA = """
 local blob = redis.call('GET', KEYS[1] .. 'job:' .. ARGV[2])
 if not blob then return 0 end
 local job = cjson.decode(blob)
-if ARGV[6] ~= '' and job['worker_id'] ~= ARGV[6] then return -1 end
+if ARGV[6] ~= '' and job['fence'] ~= ARGV[6] then return -1 end
 job['status'] = ARGV[3]
 job['finished_at'] = tonumber(ARGV[4])
 if ARGV[3] == 'done' then job['result'] = ARGV[5] else job['last_error'] = ARGV[5] end
@@ -122,7 +123,7 @@ RENEW_LUA = """
 local blob = redis.call('GET', ARGV[1] .. 'job:' .. ARGV[2])
 if not blob then return 0 end
 local job = cjson.decode(blob)
-if job['status'] ~= 'running' or job['worker_id'] ~= ARGV[3] then return 0 end
+if job['status'] ~= 'running' or job['fence'] ~= ARGV[3] then return 0 end
 job['lease_expires_at'] = tonumber(ARGV[4])
 redis.call('SET', ARGV[1] .. 'job:' .. ARGV[2], cjson.encode(job))
 return 1
@@ -150,8 +151,10 @@ for _, id in ipairs(ids) do
             redis.call('RPUSH', KEYS[2], id)
             reaped = reaped + 1
         else
-            redis.call('SREM', KEYS[1], id)
-            redis.call('ZREM', KEYS[3], id)
+            -- keep legitimately-running jobs tracked; drop stale membership only
+            if job['status'] ~= 'running' then
+                redis.call('SREM', KEYS[1], id)
+            end
         end
     end
 end
@@ -270,6 +273,7 @@ class RedisJobStore:
         if not result:
             return None
         job_id, blob = str(result[0]), result[1]
+        fence = uuid.uuid4().hex[:16]
         record = json.loads(blob)
         record.update(
             status=STATUS_RUNNING,
@@ -277,6 +281,7 @@ class RedisJobStore:
             started_at=now(),
             worker_id=worker_id or "",
             lease_expires_at=now() + lease_s,
+            fence=fence,
         )
         self._r.set(self._k_job(job_id), json.dumps(record))
         self._r.sadd(self._k_running(), job_id)
@@ -289,11 +294,12 @@ class RedisJobStore:
             attempts=record["attempts"],
             max_attempts=record["max_attempts"],
             timeout_s=record["timeout_s"],
+            fence=fence,
         )
 
-    def renew_lease(self, job_id: int, worker_id: str, lease_s: float) -> bool:
+    def renew_lease(self, job_id: int, fence: str, lease_s: float) -> bool:
         return bool(
-            self._renew(keys=[], args=[self.prefix, str(job_id), worker_id, int(now() + lease_s)])
+            self._renew(keys=[], args=[self.prefix, str(job_id), fence, int(now() + lease_s)])
         )
 
     def reap_expired(self) -> int:
@@ -320,36 +326,36 @@ class RedisJobStore:
             self._requeue(keys=[self._k_running(), self._k_ready()], args=[self.prefix])
         )
 
-    def mark_done(self, job_id: int, result, worker_id: str | None = None) -> bool:
+    def mark_done(self, job_id: int, result, worker_id: str | None = None, fence: str | None = None) -> bool:
         applied = self._finish(
             keys=[self._k_job_prefix(), self._k_running(), self._k_inflight()],
             args=[self.prefix, str(job_id), STATUS_DONE, int(now()), json.dumps(result),
-                  worker_id or ""],
+                  fence or ""],
         )
         return bool(applied) and int(applied) != -1
 
-    def mark_retry(self, job_id: int, error: str, delay_s: float, worker_id: str | None = None) -> bool:
+    def mark_retry(self, job_id: int, error: str, delay_s: float, worker_id: str | None = None, fence: str | None = None) -> bool:
         applied = self._retry(
             keys=[self._k_job_prefix(), self._k_delayed(), self._k_running(),
                   self._k_inflight()],
             args=[self.prefix, str(job_id), error, int(now() + max(delay_s, 0.0)),
-                  worker_id or ""],
+                  fence or ""],
         )
         return bool(applied) and int(applied) != -1
 
-    def mark_exhausted(self, job_id: int, error: str, worker_id: str | None = None) -> bool:
+    def mark_exhausted(self, job_id: int, error: str, worker_id: str | None = None, fence: str | None = None) -> bool:
         applied = self._finish(
             keys=[self._k_job_prefix(), self._k_running(), self._k_inflight()],
             args=[self.prefix, str(job_id), STATUS_EXHAUSTED, int(now()), error,
-                  worker_id or ""],
+                  fence or ""],
         )
         return bool(applied) and int(applied) != -1
 
-    def mark_failed(self, job_id: int, error: str, worker_id: str | None = None) -> bool:
+    def mark_failed(self, job_id: int, error: str, worker_id: str | None = None, fence: str | None = None) -> bool:
         applied = self._finish(
             keys=[self._k_job_prefix(), self._k_running(), self._k_inflight()],
             args=[self.prefix, str(job_id), STATUS_FAILED, int(now()), error,
-                  worker_id or ""],
+                  fence or ""],
         )
         return bool(applied) and int(applied) != -1
 

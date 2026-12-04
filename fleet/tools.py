@@ -71,8 +71,9 @@ class ToolRegistry:
 def load_tools(spec: str):
     """Load tools from a ``module:attribute`` string (e.g. ``roblox.jobs:TOOLS``).
 
-    Accepts a ToolRegistry, a dict of handlers, or a dict of Tools.
-    Returns (handlers_dict, registry_or_None).
+    Accepts a ToolRegistry, a dict of plain handlers, or a dict of Tool
+    objects (normalized into a registry). Returns (handlers_dict,
+    registry_or_None).
     """
     import importlib
 
@@ -84,5 +85,10 @@ def load_tools(spec: str):
     if isinstance(obj, ToolRegistry):
         return obj.handlers(), obj
     if isinstance(obj, dict):
+        if obj and all(isinstance(v, Tool) for v in obj.values()):
+            registry = ToolRegistry()
+            for tool in obj.values():
+                registry.register(tool)
+            return registry.handlers(), registry
         return obj, None
-    raise ValueError(f"{spec!r} must be a ToolRegistry or a dict of handlers.")
+    raise ValueError(f"{spec!r} must be a ToolRegistry, a dict of handlers, or a dict of Tools.")

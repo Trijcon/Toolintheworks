@@ -54,26 +54,38 @@ async def find_username_job(payload: dict) -> dict:
 async def login_account_job(payload: dict) -> dict:
     """Log into Roblox (resuming saved cookies when possible) and persist state.
 
-    Payload keys: username (or email) + password DIRECTLY, or preferably
-    ``credential_ref: "default"`` which resolves credentials from
-    ROBLOX_USERNAME/EMAIL + ROBLOX_PASSWORD in the environment at runtime -
-    so secrets never travel inside job payloads or sit in the ledger.
-    Optional: state_path (per-identity cookie file).
-    """
-    username = (payload.get("username") or payload.get("email") or "").strip()
-    password = payload.get("password") or ""
-    credential_ref = payload.get("credential_ref")
-    if credential_ref:
-        if credential_ref != "default":
-            return {"status": "error", "error": f"unknown credential_ref {credential_ref!r}"}
-        from config import load_credentials
+    Credentials come from the environment via ``credential_ref: "default"``
+    (ROBLOX_USERNAME/EMAIL + ROBLOX_PASSWORD). Fleet jobs REJECT raw
+    passwords in payloads - job payloads are persisted in the ledger, so
+    secrets must never travel in them.
 
-        creds = load_credentials()
-        username = username or creds.username or creds.email
-        password = password or creds.password
-    state_path = payload.get("state_path", DEFAULT_STATE_PATH)
+    State files default to a per-username path (``states/<username>.json``)
+    so concurrent login jobs never overwrite each other's sessions.
+    """
+    credential_ref = payload.get("credential_ref")
+    if payload.get("password"):
+        return {
+            "status": "error",
+            "error": "fleet jobs refuse raw passwords in payloads; "
+                     "set credential_ref='default' and credentials in the environment",
+        }
+    if credential_ref is None:
+        credential_ref = "default"
+    if credential_ref != "default":
+        return {"status": "error", "error": f"unknown credential_ref {credential_ref!r}"}
+
+    from config import load_credentials
+
+    creds = load_credentials()
+    username = (payload.get("username") or payload.get("email") or "").strip()
+    username = username or creds.username or creds.email
+    password = creds.password
     if not username or not password:
-        return {"status": "error", "error": "no credentials: pass username/password or credential_ref"}
+        return {"status": "error", "error": "no credentials: set ROBLOX_USERNAME/EMAIL "
+                                            "and ROBLOX_PASSWORD in the environment"}
+
+    state_path = payload.get("state_path") or f"states/{username}.json"
+    Path("states").mkdir(parents=True, exist_ok=True)
 
     config = load_browser_config()
     async with BrowserManager(
