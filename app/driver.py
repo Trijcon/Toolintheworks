@@ -3,8 +3,8 @@
 Drives Roblox's signup form with the techniques that survived live
 testing: viewport-filtered field targeting, clipboard paste (per-key
 input is mangled on some systems), Enter-key step advancement, and
-enabled-button detection. The press-and-hold challenge is NEVER
-automated - the human performs it; the driver only waits for it to clear.
+enabled-button detection. After Sign Up it waits for the site's real
+reaction (wait_outcome) instead of assuming the click succeeded.
 """
 
 import asyncio
@@ -26,15 +26,51 @@ def _pc():
     return pyperclip
 
 
+def check_os_input() -> None:
+    """Fail fast before a paid solve: OS input + clipboard must work here.
+
+    The form is typed through the OS (pyautogui) and pasted through the
+    clipboard (pyperclip), so a missing display or clipboard tool would
+    otherwise only surface AFTER the captcha solve was paid for. Raises
+    RuntimeError naming the cause.
+    """
+    try:
+        _pa().size()
+    except Exception as exc:
+        raise RuntimeError(
+            f"pyautogui cannot control a display here ({type(exc).__name__}: {exc}); "
+            "headless servers need one (xvfb-run -a ...)"
+        ) from exc
+    marker = f"tw-{random.randrange(16 ** 8):08x}"
+    for attempt in range(3):
+        try:
+            _pc().copy(marker)
+            time.sleep(0.3)
+            if _pc().paste() == marker:
+                return
+        except Exception as exc:
+            raise RuntimeError(
+                f"clipboard does not work on this display ({type(exc).__name__}: {exc}); "
+                "install xclip or xsel"
+            ) from exc
+        if attempt < 2:
+            time.sleep(0.5)
+    raise RuntimeError("clipboard round-trip failed (paste returned different text)")
+
+
 class OSFormDriver:
-    """pyautogui/pyperclip are imported lazily inside methods so this
-    module can be imported on headless machines (CI) without a display."""
-    """Fills Roblox's signup form via real OS input; human does the hold."""
+    """Fills Roblox's signup form via real OS input.
+
+    pyautogui/pyperclip are imported lazily inside methods so this module
+    can be imported on headless machines (CI) without a display.
+    """
 
     SIGNUP_URL = "https://www.roblox.com/createaccount"
+    FORM_PATH = "createaccount"
 
     def __init__(self, page):
         self.page = page
+        self._error_baseline: list[str] | None = None
 
     # -- helpers -----------------------------------------------------------
 
@@ -142,6 +178,9 @@ class OSFormDriver:
             await self._os_click(sel)
 
     async def submit(self) -> bool:
+        # remember the error-looking text already on screen: after the
+        # click only NEW text counts (the idle form has its own copy)
+        self._error_baseline = await self._visible_error_text()
         clicked = await self.page.evaluate(
             """() => {
                 const visible = Array.from(document.querySelectorAll('button'))
@@ -154,6 +193,40 @@ class OSFormDriver:
         )
         print(f"[driver] submit: {clicked}")
         return clicked is not None
+
+    async def wait_outcome(self, timeout_s: float = 45.0) -> dict:
+        """Wait for the site to react to Sign Up and classify the reaction.
+
+        The click itself proves nothing: the reaction (press-and-hold
+        modal, navigation past the form, inline errors) takes seconds to
+        render. Polls until one appears and returns
+
+            {"outcome": "challenge" | "submitted" | "error" | "unknown",
+             "url": str, "errors": [str, ...]}
+
+        "unknown" means nothing changed before the timeout - callers must
+        treat it as a failure, never as success.
+
+        Only a move from the form to the site counts as submitted (checked
+        first: Roblox navigates away only after accepting the signup). A
+        page that never loaded the form, or left the site, proves nothing.
+        """
+        deadline = time.monotonic() + timeout_s
+        while True:
+            url = self.page.url
+            if self._left_form_for_the_site(url):
+                return {"outcome": "submitted", "url": url, "errors": []}
+            if await self.challenge_present():
+                return {"outcome": "challenge", "url": url, "errors": []}
+            errors = await self.form_errors()
+            if errors:
+                return {"outcome": "error", "url": url, "errors": errors}
+            if time.monotonic() >= deadline:
+                return {"outcome": "unknown", "url": url, "errors": []}
+            await asyncio.sleep(0.5)
+
+    def _left_form_for_the_site(self, url: str) -> bool:
+        return "roblox.com" in url and self.FORM_PATH not in url
 
     async def challenge_present(self) -> bool:
         return await self.page.evaluate(
@@ -170,10 +243,23 @@ class OSFormDriver:
             await asyncio.sleep(2)
         return False
 
-    async def form_errors(self) -> list:
+    async def _visible_error_text(self) -> list:
         return await self.page.evaluate(
             """() => Array.from(document.querySelectorAll('span,div'))
                 .filter(e => e.childElementCount === 0 && e.offsetParent !== null)
                 .map(e => (e.textContent||'').trim())
-                .filter(t => /error|invalid|already|taken/i.test(t)).slice(0, 4)"""
+                .filter(t => t && /error|invalid|already|taken/i.test(t)).slice(0, 20)"""
         )
+
+    async def form_errors(self) -> list:
+        """Error-looking texts on screen that appeared since submit().
+
+        Before submit() the baseline is unknown, so everything visible is
+        returned (as before); after it only NEW text counts, so static
+        page copy can never be mistaken for a signup error.
+        """
+        texts = await self._visible_error_text()
+        baseline = self._error_baseline
+        if baseline is None:
+            return texts
+        return [t for t in texts if t not in baseline]

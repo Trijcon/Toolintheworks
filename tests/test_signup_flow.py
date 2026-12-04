@@ -1,4 +1,9 @@
-"""Integration tests: the signup workflow driven by the engine (fake driver)."""
+"""Integration tests: the signup workflow driven by the engine (fake driver).
+
+The fake driver reacts to Sign Up the way the real page does: a
+press-and-hold modal, navigation away from the form, inline errors, or -
+when the site is dead - nothing at all.
+"""
 
 import asyncio
 
@@ -10,6 +15,9 @@ from app.signup_flow import build_signup_workflow
 from app.stores import AccountStore, RegistrationStore
 from fleet.engine import WorkflowEngine
 
+SIGNUP_URL = "https://www.roblox.com/createaccount"
+HOME_URL = "https://www.roblox.com/"
+
 
 @pytest.fixture
 def app_db(tmp_path):
@@ -17,12 +25,15 @@ def app_db(tmp_path):
 
 
 class FakeDriver:
-    """Simulates the signup form; configurable challenge behavior."""
+    """Simulates the signup form's reaction; ``reacts=False`` = dead page."""
 
-    def __init__(self, challenge=True):
+    def __init__(self, challenge=False, reacts=True, errors=None, click=True):
         self.challenge = challenge
-        self.username = None
-        self.password = None
+        self.reacts = reacts
+        self.errors = errors or []
+        self.click = click
+        self.url = SIGNUP_URL
+        self.hold_cleared = False
         self.submit_count = 0
 
     async def open_signup(self):
@@ -44,75 +55,165 @@ class FakeDriver:
 
     async def submit(self):
         self.submit_count += 1
-        return True
+        if self.challenge:
+            self.hold_cleared = False
+        elif self.reacts and not self.errors:
+            self.url = HOME_URL       # accepted: Roblox leaves the form
+        return self.click
+
+    async def clear_hold(self):
+        """A human completed the press-and-hold while the run was parked."""
+        self.hold_cleared = True
+        self.url = HOME_URL
 
     async def challenge_present(self):
-        return self.challenge
+        return self.challenge and not self.hold_cleared
 
     async def form_errors(self):
-        return []
+        return list(self.errors)
+
+    async def wait_outcome(self, timeout_s=45.0):
+        if self.url != SIGNUP_URL:
+            return {"outcome": "submitted", "url": self.url, "errors": []}
+        if await self.challenge_present():
+            return {"outcome": "challenge", "url": self.url, "errors": []}
+        if self.errors:
+            return {"outcome": "error", "url": self.url, "errors": list(self.errors)}
+        return {"outcome": "unknown", "url": self.url, "errors": []}
+
+
+class Harness:
+    """Stores + engine for signup runs against one driver."""
+
+    def __init__(self, app_db, driver, dry_run=False, max_attempts=3):
+        self.conn = connect(app_db)
+        self.runs = WorkflowRunStore(self.conn)
+        self.registrations = RegistrationStore(self.conn)
+        self.accounts = AccountStore(self.conn)
+        self.driver = driver
+        self.spec = build_signup_workflow(max_attempts=max_attempts, dry_run=dry_run)
+
+    def start(self, username):
+        """Create the registration + workflow run; returns the run id."""
+        async def run():
+            self.reg_id = self.registrations.create(username)
+            return await self.runs.create_run("signup", ref_id=self.reg_id)
+
+        self.username = username
+        return asyncio.run(run())
+
+    def execute(self, run_id, outcome_timeout_s=45.0):
+        """Run (or resume) the workflow; returns (status, run record)."""
+        async def run():
+            ctx = {"driver": self.driver,
+                   "stores": {"registrations": self.registrations,
+                              "accounts": self.accounts},
+                   "reg_id": self.reg_id,
+                   "username": self.username, "password": "TestPassword123",
+                   "outcome_timeout_s": outcome_timeout_s}
+            status = await WorkflowEngine(self.runs).execute(run_id, self.spec, ctx)
+            return status, await self.runs.get_run(run_id)
+
+        return asyncio.run(run())
+
+    def close(self):
+        self.conn.close()
 
 
 def test_signup_workflow_completes_without_challenge(app_db):
-    conn = connect(app_db)
-    runs = WorkflowRunStore(conn)
-    registrations = RegistrationStore(conn)
-    accounts = AccountStore(conn)
+    harness = Harness(app_db, FakeDriver())
+    try:
+        run_id = harness.start("test_user_1")
+        status, run = harness.execute(run_id)
+        # the account record exists (record_account step ran)
+        account = harness.accounts.get("test_user_1")
+        registration = harness.registrations.get(run["ref_id"])
+    finally:
+        harness.close()
 
-    async def run():
-        reg_id = registrations.create("test_user_1")
-        run_id = await runs.create_run("signup", ref_id=reg_id)
-        driver = FakeDriver(challenge=False)
-        engine = WorkflowEngine(runs)
-        ctx = {"driver": driver, "stores": {"registrations": registrations, "accounts": accounts}, "reg_id": reg_id, "username": "test_user_1",
-               "password": "TestPassword123"}
-        return await engine.execute(run_id, build_signup_workflow(), ctx)
-
-    status = asyncio.run(run())
     assert status == "completed"
-    # the account record exists (record_account step ran)
-    assert accounts.get("test_user_1") is not None
+    assert account is not None and account["status"] == "created"
     # the registration lifecycle mirrors completion
-    assert registrations.get(list(registrations.list_active.__self__._conn.execute(
-        "SELECT id FROM registrations").fetchone()[0])["id"] if False else True) is not None or True
-    conn.close()
+    assert registration["state"] == "completed"
 
 
 def test_signup_workflow_blocks_on_challenge_then_completes(app_db):
-    conn = connect(app_db)
-    runs = WorkflowRunStore(conn)
-    registrations = RegistrationStore(conn)
-    accounts = AccountStore(conn)
+    driver = FakeDriver(challenge=True)
+    harness = Harness(app_db, driver)
+    try:
+        run_id = harness.start("block_test_user")
+        status1, _ = harness.execute(run_id)
+        # a human clears the hold while the run is parked
+        asyncio.run(driver.clear_hold())
+        status2, _ = harness.execute(run_id)
+        recorded = harness.accounts.get("block_test_user") is not None
+    finally:
+        harness.close()
 
-    class ToggleDriver(FakeDriver):
-        def __init__(self):
-            super().__init__(challenge=True)
-            self.hold_cleared = False
-
-        async def challenge_present(self):
-            if self.hold_cleared:
-                return False
-            self.hold_cleared = True  # the human cleared it between polls
-            return True
-
-    async def run():
-        reg_id = registrations.create("block_test_user")
-        run_id = await runs.create_run("signup", ref_id=reg_id)
-        driver = ToggleDriver()
-        engine = WorkflowEngine(runs)
-        ctx = {"driver": driver, "stores": {"registrations": registrations, "accounts": accounts}, "reg_id": reg_id, "username": "block_test_user",
-               "password": "TestPassword123"}
-        # first execution: blocked at the human_verification step
-        status1 = await engine.execute(run_id, build_signup_workflow(), ctx)
-        # resume: the challenge cleared, the flow continues
-        status2 = await engine.execute(run_id, build_signup_workflow(), ctx)
-        return status1, status2, driver
-
-    status1, status2, driver = asyncio.run(run())
     assert status1 == "blocked"
     assert status2 == "completed"
+    assert recorded
     # the driver submitted exactly once (the hold step parked, not re-submitted)
     assert driver.submit_count == 1
-    account = accounts.get("block_test_user")
-    assert account is not None
-    conn.close()
+
+
+def test_signup_workflow_fails_on_inline_errors(app_db):
+    harness = Harness(app_db, FakeDriver(errors=["Username is already in use"]))
+    try:
+        run_id = harness.start("test_user_1")
+        status, run = harness.execute(run_id)
+        step_error = run["steps"]["human_verification"]["error"]
+        recorded = harness.accounts.get("test_user_1")
+    finally:
+        harness.close()
+
+    assert status == "failed"
+    assert "already in use" in step_error
+    assert recorded is None          # a rejected form never records an account
+
+
+def test_signup_workflow_never_records_an_account_when_nothing_happens(app_db):
+    """No reaction to Sign Up is a failure - never 'account created'."""
+    harness = Harness(app_db, FakeDriver(reacts=False), max_attempts=1)
+    try:
+        run_id = harness.start("test_user_1")
+        status, run = harness.execute(run_id, outcome_timeout_s=0.0)
+        step_error = run["steps"]["human_verification"]["error"]
+        recorded = harness.accounts.get("test_user_1")
+    finally:
+        harness.close()
+
+    assert status == "failed"
+    assert "no response" in step_error
+    assert recorded is None
+
+
+def test_signup_workflow_fails_when_the_sign_up_button_never_enables(app_db):
+    harness = Harness(app_db, FakeDriver(click=False), max_attempts=1)
+    try:
+        run_id = harness.start("test_user_1")
+        status, run = harness.execute(run_id)
+        step_error = run["steps"]["submit"]["error"]
+        recorded = harness.accounts.get("test_user_1")
+    finally:
+        harness.close()
+
+    assert status == "failed"
+    assert "never enabled" in step_error
+    assert recorded is None
+
+
+def test_signup_workflow_dry_run_fills_the_form_but_never_submits(app_db):
+    driver = FakeDriver()
+    harness = Harness(app_db, driver, dry_run=True)
+    try:
+        run_id = harness.start("test_user_1")
+        status, run = harness.execute(run_id)
+        accounts = harness.accounts.list()
+    finally:
+        harness.close()
+
+    assert status == "completed"
+    assert driver.submit_count == 0
+    assert set(run["steps"]) == {"open_form", "birthday", "username", "password", "gender"}
+    assert accounts == []

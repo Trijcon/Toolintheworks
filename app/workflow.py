@@ -46,13 +46,14 @@ class RegistrationWorkflow:
 
     def __init__(self, registrations: RegistrationStore, accounts: AccountStore,
                  driver, mail_client=None, hold_timeout_s: float = 300.0,
-                 email_wait_s: float = 300.0):
+                 email_wait_s: float = 300.0, outcome_timeout_s: float = 45.0):
         self.registrations = registrations
         self.accounts = accounts
         self.driver = driver
         self.mail_client = mail_client
         self.hold_timeout_s = hold_timeout_s
         self.email_wait_s = email_wait_s
+        self.outcome_timeout_s = outcome_timeout_s
 
     async def run(self, reg_id: int, dry_run: bool = False) -> str:
         """Execute (or resume) the registration; returns the final state."""
@@ -92,8 +93,13 @@ class RegistrationWorkflow:
                 self.registrations.set_error(reg_id, "Sign Up button never enabled")
                 return await self._fail(reg_id, username, password, "submit failed")
 
-            # human gate: wait for the press-and-hold to clear
-            if await self.driver.challenge_present():
+            # the site's reaction to Sign Up decides what happens next; the
+            # click alone proves nothing
+            outcome = await self.driver.wait_outcome(self.outcome_timeout_s)
+            print(f"[workflow] after Sign Up: {outcome['outcome']} (url={outcome['url']})")
+
+            if outcome["outcome"] == "challenge":
+                # human gate: wait for the press-and-hold to clear
                 self.registrations.set_state(reg_id, HOLDING, "human press-and-hold required")
                 print("[workflow] YOUR TURN: press and hold the button")
                 cleared = await self.driver.wait_challenge_cleared(self.hold_timeout_s)
@@ -101,11 +107,16 @@ class RegistrationWorkflow:
                     self.registrations.set_error(reg_id, "hold not completed in time")
                     return await self._fail(reg_id, username, password, "hold not completed")
                 self.registrations.set_state(reg_id, HOLD_CLEARED)
+                outcome = await self.driver.wait_outcome(self.outcome_timeout_s)
+                print(f"[workflow] after hold: {outcome['outcome']} (url={outcome['url']})")
 
-            errors = await self.driver.form_errors()
-            if errors:
-                self.registrations.set_error(reg_id, "; ".join(errors))
-                return await self._fail(reg_id, username, password, errors[0])
+            if outcome["errors"]:
+                self.registrations.set_error(reg_id, "; ".join(outcome["errors"]))
+                return await self._fail(reg_id, username, password, outcome["errors"][0])
+            if outcome["outcome"] != "submitted":
+                self.registrations.set_error(reg_id, "no response from Roblox after Sign Up")
+                return await self._fail(reg_id, username, password,
+                                        "no response after Sign Up")
 
             self.registrations.set_state(reg_id, COMPLETED)
             if self.accounts.get(username) is None:

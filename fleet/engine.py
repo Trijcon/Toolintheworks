@@ -164,6 +164,7 @@ class WorkflowEngine:
         while True:
             attempt += 1
             await self.store.set_step(run_id, step.name, "running", attempt)
+            logger.info("Step %s: running (attempt %d)", step.name, attempt)
             try:
                 result = await step.action(ctx)
             except asyncio.CancelledError:
@@ -174,6 +175,7 @@ class WorkflowEngine:
             if result.ok:
                 await self.store.set_step(run_id, step.name, StepStatus.SUCCESS,
                                           attempt)
+                logger.info("Step %s: ok", step.name)
                 return "success"
 
             if result.is_blocked:
@@ -181,6 +183,8 @@ class WorkflowEngine:
                     run_id, step.name, StepStatus.BLOCKED, attempt,
                     error=result.blocked_reason,
                 )
+                logger.warning("Step %s: blocked (%s)", step.name,
+                               result.blocked_reason)
                 return "blocked"
 
             if result.is_permanent:
@@ -188,6 +192,7 @@ class WorkflowEngine:
                     run_id, step.name, StepStatus.FAILED, attempt,
                     error=result.error,
                 )
+                logger.error("Step %s: failed (%s)", step.name, result.error)
                 return "failed"
 
             if attempt >= step.max_attempts:

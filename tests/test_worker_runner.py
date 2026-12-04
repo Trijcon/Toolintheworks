@@ -86,3 +86,28 @@ def test_worker_cli_bad_handler_spec_exits_with_error(runner_env):
     finally:
         if proc.poll() is None:
             proc.kill()
+
+
+def test_worker_cli_shows_its_startup_banner_and_job_results(runner_env):
+    """An idle worker must not look hung: the banner and each finished job
+    are printed (they were logged at INFO with logging never configured)."""
+    store = JobStore(runner_env["db"])
+    store.enqueue(JobSpec(kind="test.echo", payload={"n": 1}))
+    store.close()
+
+    proc = start_worker(sys.executable, runner_env["db"], runner_env["handlers"])
+    try:
+        store = JobStore(runner_env["db"])
+        assert wait_for(store, "done", 1, timeout_s=30), "echo job did not complete"
+        time.sleep(0.5)                       # let the result line reach stderr
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    out, _ = proc.communicate()
+
+    assert "Worker starting: 2 handler(s) ['test.echo', 'test.fail_once']" in out
+    assert "waiting for jobs" in out
+    assert "Job 1 (test.echo) done." in out

@@ -250,3 +250,29 @@ def test_ctx_is_shared_between_steps():
     ])
     asyncio.run(engine.execute(run_id, spec, {}))
     assert seen["value"] == 42
+
+
+def test_engine_logs_each_step_so_a_long_run_is_observable(caplog):
+    """Steps can take a minute each (page loads, captcha waits): the engine
+    reports start and result at INFO, not only retries at WARNING."""
+    import logging
+
+    async def step(ctx):
+        return StepResult.ok()
+
+    async def blocked_step(ctx):
+        return StepResult.blocked("press-and-hold required")
+
+    engine = make_engine()
+    run_id = asyncio.run(engine.store.create_run("wf"))
+    spec = WorkflowSpec(name="wf", steps=[
+        StepSpec(name="open_form", action=step),
+        StepSpec(name="hold", action=blocked_step),
+    ])
+    with caplog.at_level(logging.INFO, logger="fleet.engine"):
+        status = asyncio.run(engine.execute(run_id, spec, {}))
+
+    assert status == "blocked"
+    assert "Step open_form: running (attempt 1)" in caplog.text
+    assert "Step open_form: ok" in caplog.text
+    assert "Step hold: blocked (press-and-hold required)" in caplog.text

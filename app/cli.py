@@ -18,8 +18,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from logger import setup_console_logging
+
 from .database import connect
 from .runs import WorkflowRunStore
+from .states import COMPLETED, EMAIL_PENDING, EMAIL_VERIFIED, FAILED, FORM_FILLED
 from .stores import AccountStore, RegistrationStore, SettingsStore
 from .signup_flow import build_signup_workflow
 
@@ -27,6 +30,42 @@ from .signup_flow import build_signup_workflow
 def _stores(args):
     conn = connect(getattr(args, "db", "app.db"))
     return conn, AccountStore(conn), RegistrationStore(conn), SettingsStore(conn)
+
+
+def _os_input_ready(tag: str) -> bool:
+    """The form is typed through the OS: fail BEFORE the paid captcha solve
+    when this machine cannot drive a display or the clipboard."""
+    from .driver import check_os_input
+
+    try:
+        check_os_input()
+    except RuntimeError as exc:
+        print(f"[{tag}] preflight failed: {exc}", file=sys.stderr)
+        return False
+    return True
+
+
+async def _confirm_session(session, tag: str) -> None:
+    """Advisory: ask Roblox's API whether the new session is authenticated."""
+    from roblox.auth import is_logged_in
+
+    user = await is_logged_in(session)
+    if user:
+        print(f"[{tag}] verified: session is signed in as {user.username} "
+              f"(id {user.user_id})")
+    else:
+        print(f"[{tag}] could not confirm the session through Roblox's API - "
+              "check the account before relying on it")
+
+
+async def _save_debug_shot(page, name: str) -> None:
+    """Keep a picture of the last page: a headless run has no one watching."""
+    try:
+        path = f"signup_{name}.png"
+        await page.screenshot(path=path)
+        print(f"[{name}] screenshot saved: {path}")
+    except Exception as exc:
+        print(f"[{name}] screenshot failed: {exc}")
 
 
 def cmd_accounts_list(args) -> int:
@@ -95,7 +134,6 @@ def cmd_config_set(args) -> int:
 
 
 async def _signup(args):
-    from .px import solve_signup_clearance
     from .driver import OSFormDriver
     from .workflow import RegistrationWorkflow, generate_password
     from roblox.username import UsernameValidator, find_available
@@ -104,6 +142,10 @@ async def _signup(args):
     conn = connect(args.db)
     registrations = RegistrationStore(conn)
     accounts = AccountStore(conn)
+
+    if not _os_input_ready("signup"):
+        conn.close()
+        return 1
 
     if args.resume:
         # RESUME: reuse the record's username/password; the workflow
@@ -122,7 +164,15 @@ async def _signup(args):
         reg_id = registrations.create(username)
         print(f"registration #{reg_id}: username {username}")
 
-    preflight = await solve_signup_clearance()
+    from .px import solve_signup_clearance
+
+    if args.dry_run:
+        # rehearsal only: no captcha spend, no proxy traffic, no account
+        print("[signup] dry-run: form is filled and Sign Up is never clicked "
+              "(captcha pre-solve skipped)")
+        preflight = None
+    else:
+        preflight = await solve_signup_clearance()
 
     async with BrowserManager(headless=False, timeout_ms=30000) as manager:
         session_kwargs = {}
@@ -142,48 +192,98 @@ async def _signup(args):
         )
         state = await workflow.run(reg_id, dry_run=args.dry_run)
         print(f"final state: {state}")
+        page = driver.page
+        if state in (COMPLETED, EMAIL_PENDING, EMAIL_VERIFIED):
+            if not args.dry_run:
+                await _confirm_session(session, "signup")
+        else:
+            await _save_debug_shot(page, f"signup_{state}")
+    record = registrations.get(reg_id)
     conn.close()
-    return 0
+    return _signup_exit_code(record, dry_run=args.dry_run)
+
+
+def _signup_exit_code(record: dict, dry_run: bool) -> int:
+    """0 = account created (a dry run: form filled), 2 = parked at the
+    press-and-hold, 1 = any other failure."""
+    state = record["state"]
+    if state in (COMPLETED, EMAIL_PENDING, EMAIL_VERIFIED):
+        return 0
+    if dry_run and state == FORM_FILLED:
+        return 0
+    if state == FAILED and record["error"].startswith("hold not completed"):
+        return 2
+    return 1
 
 
 def cmd_signup(args) -> int:
+    # progress (captcha pre-solve, navigation) is reported through logging
+    setup_console_logging()
     return asyncio.run(_signup(args))
 
 
 def cmd_workflow_run(args) -> int:
-    from .px import solve_signup_clearance
-    from .driver import OSFormDriver
-    from .workflow import RegistrationWorkflow, generate_password
-    from roblox.username import UsernameValidator, find_available
-    from browser.manager import BrowserManager
-    from fleet.engine import WorkflowEngine
+    setup_console_logging()
 
     async def run():
+        from .px import solve_signup_clearance
+        from .driver import OSFormDriver
+        from .workflow import RegistrationWorkflow, generate_password
+        from roblox.username import UsernameValidator, find_available
+        from browser.manager import BrowserManager
+        from fleet.engine import WorkflowEngine
+
         conn = connect(args.db)
         runs = WorkflowRunStore(conn)
         registrations = RegistrationStore(conn)
         accounts = AccountStore(conn)
 
-        if args.resume:
-            run_record = runs.get_run(args.resume)
+        if not _os_input_ready("workflow"):
+            conn.close()
+            return 1
+
+        dry_run = getattr(args, "dry_run", False)
+        # only the `resume` subcommand carries a run id
+        resume_id = getattr(args, "resume", None)
+        if resume_id:
+            run_record = await runs.get_run(resume_id)
             if run_record is None:
-                print(f"workflow run {args.resume} not found")
+                print(f"workflow run {resume_id} not found")
                 conn.close()
                 return 1
             reg_id = run_record.get("ref_id")
             record = registrations.get(reg_id)
+            if record is None:
+                print(f"registration {reg_id} for run {resume_id} not found")
+                conn.close()
+                return 1
             username = record["username"]
+            # the password typed into the form on the first attempt
             password = record.get("password") or generate_password()
-            print(f"resuming run #{args.resume} (registration #{reg_id}: {username})")
+            print(f"resuming run #{resume_id} (registration #{reg_id}: {username})")
+            # the browser that was parked is gone and every step needs a
+            # live page again: the flow restarts from the top with the
+            # same identity instead of "continuing" on a blank tab
+            steps = {name: {"status": "pending", "attempts": 0, "error": "", "at": 0.0}
+                     for name in run_record.get("steps", {})}
+            await runs.set_steps(resume_id, steps)
         else:
             check = await find_available(UsernameValidator(), max_attempts=15)
             username = check.username
             password = generate_password()
-            reg_id = registrations.create(username)
-            run_id = await runs.create_run(args.name, ref_id=reg_id)
+            reg_id = registrations.create(username, password=password)
+            # a rehearsal is named as one, so it is never mistaken for a real run
+            run_id = await runs.create_run(
+                f"{args.name} (dry-run)" if dry_run else args.name, ref_id=reg_id)
             print(f"workflow run #{run_id}: username {username}")
 
-        preflight = await solve_signup_clearance()
+        if dry_run:
+            # rehearsal only: no captcha spend, no proxy traffic, no account
+            print("[workflow] dry-run: form is filled and Sign Up is never clicked "
+                  "(captcha pre-solve skipped)")
+            preflight = None
+        else:
+            preflight = await solve_signup_clearance()
 
         async with BrowserManager(headless=False, timeout_ms=30000) as manager:
             session_kwargs = {}
@@ -204,9 +304,28 @@ def cmd_workflow_run(args) -> int:
                 "reg_id": reg_id,
             }
             engine = WorkflowEngine(runs)
-            spec = build_signup_workflow()
-            status = await engine.execute(args.resume or run_id, spec, ctx)
+            spec = build_signup_workflow(dry_run=dry_run)
+            run_id = resume_id or run_id
+            status = await engine.execute(run_id, spec, ctx)
+            if status == "blocked" and resume_id:
+                # resuming means someone is at the keyboard now: keep the
+                # window open for the press-and-hold, then carry on
+                hold_timeout_s = getattr(args, "hold_timeout", 300.0)
+                print(f"[workflow] YOUR TURN: press and hold the button "
+                      f"(waiting up to {hold_timeout_s:.0f}s)")
+                if await driver.wait_challenge_cleared(hold_timeout_s):
+                    status = await engine.execute(run_id, spec, ctx)
             print(f"workflow status: {status}")
+            if status == "completed":
+                if not dry_run:
+                    await _confirm_session(session, "workflow")
+            else:
+                # say which step stopped the run and why, right here
+                run = await runs.get_run(run_id)
+                for name, step in run["steps"].items():
+                    if step["status"] in ("failed", "blocked") and step.get("error"):
+                        print(f"[workflow] step {name}: {step['error']}")
+                await _save_debug_shot(driver.page, f"workflow_{status}")
         conn.close()
         return 0 if status == "completed" else (2 if status == "blocked" else 1)
 
@@ -273,7 +392,8 @@ def main(argv: list[str] | None = None) -> int:
     config_set_p.add_argument("--db", default="app.db")
 
     signup_parser = subparsers.add_parser(
-        "signup", help="Run an interactive signup (human does the press-and-hold)."
+        "signup", help="Run one signup (captcha pre-solved when CAPZY_API_KEY "
+                       "and PROXY_URL are set)."
     )
     signup_parser.add_argument("--db", default="app.db")
     signup_parser.add_argument("--dry-run", action="store_true",
@@ -291,11 +411,17 @@ def main(argv: list[str] | None = None) -> int:
     wrun_p = workflow_sub.add_parser("run", help="Start a workflow run.")
     wrun_p.add_argument("name", help="Workflow name (signup).")
     wrun_p.add_argument("--db", default="app.db")
-    wrun_p.add_argument("--dry-run", action="store_true")
+    wrun_p.add_argument("--dry-run", action="store_true",
+                        help="Fill the form but never click Sign Up (no account, "
+                             "no captcha spend, no proxy traffic).")
     wrun_p.add_argument("--hold-timeout", type=float, default=300.0)
-    wresume_p = workflow_sub.add_parser("resume", help="Resume a blocked/failed run.")
+    wresume_p = workflow_sub.add_parser(
+        "resume", help="Re-run a parked/failed run with the same identity; if the "
+                       "press-and-hold appears, waits for you to do it.")
     wresume_p.add_argument("id", type=int)
     wresume_p.add_argument("--db", default="app.db")
+    wresume_p.add_argument("--hold-timeout", type=float, default=300.0,
+                           help="Seconds to wait for you to complete the press-and-hold.")
     wstatus_p = workflow_sub.add_parser("status", help="Show workflow run(s).")
     wstatus_p.add_argument("id", nargs="?", default=None)
     wstatus_p.add_argument("--status", default=None, help="Filter by status.")

@@ -71,24 +71,37 @@ async def step_submit(ctx) -> StepResult:
 
 
 async def step_human_verification(ctx) -> StepResult:
-    """External human verification (HUMAN/PerimeterX press-and-hold).
+    """Wait for the site's reaction to Sign Up and classify it.
 
-    BLOCKED while the challenge is on screen; resuming re-evaluates it.
-    If the challenge is gone, the step succeeds and the flow continues.
+    The click itself proves nothing - the reaction takes seconds to
+    render. A press-and-hold modal (HUMAN/PerimeterX) BLOCKS the
+    workflow; resuming re-evaluates it. Inline errors fail it
+    permanently, and no reaction at all is a transient failure - never a
+    success.
     """
     driver = _driver(ctx)
-    if await driver.challenge_present():
+    outcome = ctx["outcome"] = await driver.wait_outcome(ctx.get("outcome_timeout_s", 45.0))
+    kind = outcome["outcome"]
+    print(f"[signup] after Sign Up: {kind} (url={outcome['url']})"
+          + (f" errors={outcome['errors']}" if outcome["errors"] else ""))
+    if kind == "challenge":
         return StepResult.blocked(
             "press-and-hold requires human verification in the open browser window"
         )
+    if kind == "error":
+        return StepResult.permanent("; ".join(outcome["errors"]))
+    if kind != "submitted":
+        return StepResult.transient("no response from Roblox after Sign Up")
     return StepResult.ok()
 
 
 async def step_validate(ctx) -> StepResult:
-    driver = _driver(ctx)
-    errors = await driver.form_errors()
-    if errors:
-        return StepResult.permanent("; ".join(errors))
+    """Gate before recording: Sign Up must have ended in navigation away
+    from the form. An error reaction or a missing one never reaches
+    record_account."""
+    outcome = ctx.get("outcome")
+    if not outcome or outcome["outcome"] != "submitted":
+        return StepResult.transient("signup was not confirmed by navigation past the form")
     return StepResult.ok()
 
 
@@ -105,26 +118,30 @@ async def step_record_account(ctx) -> StepResult:
 # -- definition --------------------------------------------------------------
 
 
-def build_signup_workflow(max_attempts: int = 3) -> WorkflowSpec:
+def build_signup_workflow(max_attempts: int = 3, dry_run: bool = False) -> WorkflowSpec:
     """The signup workflow definition (fully autonomous except the PX gate).
 
     The human_verification step is the ONLY step that can park the
     workflow in BLOCKED - and only because the external service (HUMAN/
     PerimeterX) requires it. If a solver integration becomes available,
     its action replaces this step's action without touching the engine.
+
+    ``dry_run`` stops after the form is filled: Sign Up is never clicked
+    and no account is recorded.
     """
-    return WorkflowSpec(
-        name="signup",
-        steps=[
-            StepSpec(name="open_form", action=step_open_form, max_attempts=max_attempts),
-            StepSpec(name="birthday", action=step_birthday, max_attempts=2),
-            StepSpec(name="username", action=step_username, max_attempts=max_attempts),
-            StepSpec(name="password", action=step_password, max_attempts=max_attempts),
-            StepSpec(name="gender", action=step_gender, max_attempts=2),
+    steps = [
+        StepSpec(name="open_form", action=step_open_form, max_attempts=max_attempts),
+        StepSpec(name="birthday", action=step_birthday, max_attempts=2),
+        StepSpec(name="username", action=step_username, max_attempts=max_attempts),
+        StepSpec(name="password", action=step_password, max_attempts=max_attempts),
+        StepSpec(name="gender", action=step_gender, max_attempts=2),
+    ]
+    if not dry_run:
+        steps += [
             StepSpec(name="submit", action=step_submit, max_attempts=max_attempts),
             StepSpec(name="human_verification", action=step_human_verification,
                      max_attempts=max_attempts),
             StepSpec(name="validate", action=step_validate, max_attempts=2),
             StepSpec(name="record_account", action=step_record_account, max_attempts=1),
-        ],
-    )
+        ]
+    return WorkflowSpec(name="signup", steps=steps)

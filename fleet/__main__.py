@@ -13,12 +13,17 @@ Usage:
 import argparse
 import asyncio
 import json
+import logging
 import os
 import sys
+
+from logger import redact_url, setup_console_logging
 
 from .jobs import JobSpec
 from .store import JobStore
 from .worker_runner import run_worker_forever
+
+logger = logging.getLogger(__name__)
 
 
 def _status(store: JobStore) -> int:
@@ -51,6 +56,9 @@ def _enqueue(store: JobStore, kind: str, payload: str, max_attempts: int, timeou
 
 
 def _worker(args) -> int:
+    # without this the pool's INFO logs (startup banner, job results) are
+    # dropped and an idle worker is indistinguishable from a hung one
+    setup_console_logging()
     handlers_spec = args.handlers
     if args.backend:
         from .redis_store import RedisJobStore
@@ -60,6 +68,7 @@ def _worker(args) -> int:
         except Exception as exc:
             print(f"Could not connect to Redis: {exc}", file=sys.stderr)
             return 1
+        logger.info("Connected to queue %s", redact_url(args.backend))
     else:
         store = JobStore(args.db)
     try:

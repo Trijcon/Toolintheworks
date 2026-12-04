@@ -28,6 +28,17 @@ def test_enqueue_claim_roundtrip(store):
     assert store.claim_next() is None
 
 
+def test_connection_error_never_echoes_the_password():
+    """The Redis URL can carry a password; the error must not repeat it."""
+    with pytest.raises(StoreError) as excinfo:
+        RedisJobStore.from_url("redis://:s3cret-pw@127.0.0.1:1/0")
+
+    message = str(excinfo.value)
+    assert "Could not connect to Redis" in message
+    assert "s3cret-pw" not in message
+    assert "127.0.0.1:1" in message          # the target is still identifiable
+
+
 def test_claim_is_fifo_and_exclusive(store):
     first = store.enqueue(JobSpec(kind="a"))
     second = store.enqueue(JobSpec(kind="b"))

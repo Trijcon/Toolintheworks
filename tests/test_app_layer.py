@@ -161,22 +161,33 @@ def test_settings_all(settings):
 
 
 class FakeDriver:
-    """Drives the workflow without a browser; configurable challenge."""
+    """Drives the workflow without a browser. Simulates the page's reaction
+    to Sign Up: a press-and-hold, navigation away, inline errors, or - with
+    ``reacts=False`` - nothing at all."""
 
-    def __init__(self, challenge_after_submit=True, clears=True, errors=None):
+    SIGNUP_URL = "https://www.roblox.com/createaccount"
+
+    def __init__(self, challenge_after_submit=True, clears=True, errors=None,
+                 reacts=True):
         self.challenge_after_submit = challenge_after_submit
         self.clears = clears
         self.errors = errors or []
+        self.reacts = reacts
+        self.url = self.SIGNUP_URL
         self.username = None
         self.password = None
         self._challenge_shown = False
-        self.visited = []
 
         class FakePage:
             async def goto(self, url, wait_until="load"):
                 pass
 
         self.page = FakePage()
+
+    def _leave_form_if_accepted(self):
+        """Roblox navigates away only when it accepts the signup."""
+        if self.reacts and not self.errors:
+            self.url = "https://www.roblox.com/"
 
     async def open_signup(self, goto=None):
         return None
@@ -196,17 +207,32 @@ class FakeDriver:
         return None
 
     async def submit(self):
-        self._challenge_shown = self.challenge_after_submit
+        if self.challenge_after_submit:
+            self._challenge_shown = True
+        else:
+            self._leave_form_if_accepted()
         return True
 
     async def challenge_present(self):
-        return self._challenge_shown and not self.clears
+        return self._challenge_shown
 
     async def wait_challenge_cleared(self, timeout_s=300):
         if self.clears:
             self._challenge_shown = False
+            self._leave_form_if_accepted()
             return True
         return False
+
+    async def wait_outcome(self, timeout_s=45.0):
+        if self.url != self.SIGNUP_URL:
+            outcome, errors = "submitted", []
+        elif self._challenge_shown:
+            outcome, errors = "challenge", []
+        elif self.errors:
+            outcome, errors = "error", list(self.errors)
+        else:
+            outcome, errors = "unknown", []
+        return {"outcome": outcome, "url": self.url, "errors": errors}
 
     async def form_errors(self):
         return self.errors
@@ -399,3 +425,56 @@ def test_workflow_form_errors_fail_the_registration(tmp_path):
     record = registrations.get(reg_id)
     assert "already in use" in record["error"]
     conn.close()
+
+
+def test_workflow_no_reaction_is_a_failure_not_a_success(tmp_path):
+    """A page that ignores Sign Up must never be recorded as 'created'."""
+    conn = connect(str(tmp_path / "app.db"))
+    registrations = RegistrationStore(conn)
+    accounts = AccountStore(conn)
+    reg_id = registrations.create("user1")
+
+    driver = FakeDriver(challenge_after_submit=False, reacts=False)
+    workflow = RegistrationWorkflow(registrations, accounts, driver,
+                                    outcome_timeout_s=0.05)
+    final = asyncio.run(workflow.run(reg_id))
+
+    assert final == "failed"
+    assert "no response" in registrations.get(reg_id)["error"]
+    assert accounts.get("user1")["status"] == "failed"
+    conn.close()
+
+
+def test_workflow_error_after_a_cleared_hold_fails(tmp_path):
+    conn = connect(str(tmp_path / "app.db"))
+    registrations = RegistrationStore(conn)
+    accounts = AccountStore(conn)
+    reg_id = registrations.create("user1")
+
+    driver = FakeDriver(challenge_after_submit=True, clears=True,
+                        errors=["Something went wrong"])
+    workflow = RegistrationWorkflow(registrations, accounts, driver)
+    final = asyncio.run(workflow.run(reg_id))
+
+    assert final == "failed"
+    assert "Something went wrong" in registrations.get(reg_id)["error"]
+    conn.close()
+
+
+# -- CLI exit codes -----------------------------------------------------------
+
+
+def test_signup_exit_codes():
+    from app.cli import _signup_exit_code
+
+    created = {"state": "completed", "error": ""}
+    parked = {"state": "failed", "error": "hold not completed in time"}
+    rejected = {"state": "failed", "error": "username did not land"}
+    filled = {"state": "form_filled", "error": ""}
+
+    assert _signup_exit_code(created, dry_run=False) == 0
+    assert _signup_exit_code({"state": "email_verified", "error": ""}, dry_run=False) == 0
+    assert _signup_exit_code(parked, dry_run=False) == 2      # press-and-hold
+    assert _signup_exit_code(rejected, dry_run=False) == 1
+    assert _signup_exit_code(filled, dry_run=True) == 0
+    assert _signup_exit_code(filled, dry_run=False) == 1

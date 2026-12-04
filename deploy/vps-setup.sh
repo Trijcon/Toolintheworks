@@ -1,34 +1,33 @@
 #!/usr/bin/env bash
-# VPS setup for Toolintheworks (Ubuntu 22.04 / 24.04, 2GB+ RAM).
-# Run as root on a fresh VPS:
-#   bash vps-setup.sh
+# VPS setup for Toolintheworks (Ubuntu 22.04 / 24.04 / newer, 2GB+ RAM).
+# Run as root, or as a sudo user (the tree is handed back to that user):
+#   sudo bash vps-setup.sh
 # Then edit /opt/toolintheworks/.env and run:
-#   cd /opt/toolintheworks && python -m app signup
+#   cd /opt/toolintheworks && xvfb-run -a ./.venv/bin/python -m app workflow run signup
 
 set -euo pipefail
 
 APP_DIR="/opt/toolintheworks"
 REPO_URL="${REPO_URL:-https://github.com/Trijcon/Toolintheworks.git}"
-BRANCH="${BRANCH:-main}"
+# The application layer (python -m app) lives on this branch until it is
+# merged to main; override with BRANCH=... if yours differs.
+BRANCH="${BRANCH:-feature/fleet-core}"
 
 echo "== Toolintheworks VPS setup =="
-echo "App dir: ${APP_DIR}"
+echo "App dir: ${APP_DIR}  branch: ${BRANCH}"
 
-# 1. System packages: python, build deps for playwright, xvfb (virtual
-#    display for the OS-level form driver), git
+# 1. System packages: python + venv, git, and a virtual display with a
+#    clipboard (xvfb/xclip) for the OS-level form driver. Chromium's own
+#    libraries come from `playwright install --with-deps` below, which
+#    knows the right package names per release.
 echo "== Installing system packages =="
 apt-get update -qq
-apt-get install -y -qq python3 python3-venv python3-pip git \
-    xvfb x11-utils xclip \
-    libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 \
-    libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 \
-    libxrandr2 libgbm1 libasound2
+apt-get install -y -qq python3 python3-venv python3-pip git xvfb x11-utils xclip
 
 # 2. Clone or update the repo
 if [ -d "${APP_DIR}/.git" ]; then
     echo "== Updating existing repo =="
     cd "${APP_DIR}"
-    git fetch origin
     git checkout "${BRANCH}"
     git pull origin "${BRANCH}"
 else
@@ -42,8 +41,18 @@ python3 -m venv .venv
 ./.venv/bin/pip install --upgrade pip -q
 ./.venv/bin/pip install -r requirements.txt -q
 
-# 4. Playwright Chromium (+ system deps via --with-deps needs apt; already installed above)
-./.venv/bin/python -m playwright install chromium
+# 4. Playwright Chromium with its system libraries
+if ! ./.venv/bin/python -m playwright install --with-deps chromium; then
+    echo "== --with-deps failed; installing Chromium libraries explicitly =="
+    # the t64 renames on newer releases make some names virtual
+    apt-get install -y -qq libnss3 libnspr4 libatk1.0-0t64 libatk-bridge2.0-0t64 \
+        libcups2t64 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 \
+        libxrandr2 libgbm1 libasound2t64 \
+    || apt-get install -y -qq libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 \
+        libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 \
+        libxrandr2 libgbm1 libasound2
+    ./.venv/bin/python -m playwright install chromium
+fi
 
 # 5. .env — create from template if missing (DO NOT overwrite existing secrets)
 if [ ! -f .env ]; then
@@ -57,14 +66,25 @@ else
     echo "== .env already exists; keeping it =="
 fi
 
-# 6. Virtual display service (the OS-level form driver needs an X display;
-#    xvfb-run provides one per command)
+# 6. Hand the tree back to the invoking user when run through sudo, so
+#    git pull, app.db writes and the browser work without root.
+if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+    chown -R "${SUDO_USER}:${SUDO_USER}" "${APP_DIR}"
+    echo "== Ownership given to ${SUDO_USER} =="
+fi
+
 echo "== Setup complete =="
 echo
-echo "Run a signup (through xvfb virtual display):"
-echo "  cd ${APP_DIR} && xvfb-run -a ./.venv/bin/python -m app signup"
+echo "Free rehearsal (fills the form, never clicks Sign Up):"
+echo "  cd ${APP_DIR} && xvfb-run -a ./.venv/bin/python -m app workflow run signup --dry-run"
 echo
-echo "Other commands:"
+echo "One real signup (exit 0 = created, 2 = parked at the press-and-hold, 1 = failure):"
+echo "  cd ${APP_DIR} && xvfb-run -a ./.venv/bin/python -m app workflow run signup"
+echo
+echo "Results:"
+echo "  ./.venv/bin/python -m app workflow status"
 echo "  ./.venv/bin/python -m app accounts list"
 echo "  ./.venv/bin/python -m app accounts export --format json --out accounts.json"
-echo "  ./.venv/bin/python -m fleet worker --backend redis://HOST:6379/0 --env vps --handlers roblox.jobs:HANDLERS"
+echo
+echo "Fleet worker (inside tmux; silent while idle):"
+echo "  ./.venv/bin/python -m fleet worker --backend redis://127.0.0.1:6379/0 --env vps --handlers roblox.jobs:HANDLERS"
