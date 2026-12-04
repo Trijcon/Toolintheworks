@@ -69,6 +69,12 @@ async def _save_debug_shot(page, name: str) -> None:
         print(f"[{name}] screenshot failed: {exc}")
 
 
+def _report_no_clearance(tag: str, exc: Exception) -> None:
+    print(f"[{tag}] stopping before any signup attempt: {exc}\n"
+          f"[{tag}] continuing without clearance would load the signup from "
+          "this machine's own IP", file=sys.stderr)
+
+
 def cmd_accounts_list(args) -> int:
     conn, accounts, _, _ = _stores(args)
     accounts_list = accounts.list()
@@ -165,7 +171,7 @@ async def _signup(args):
         reg_id = registrations.create(username)
         print(f"registration #{reg_id}: username {username}")
 
-    from .px import solve_signup_clearance
+    from .px import ClearanceUnavailableError, solve_signup_clearance
 
     if args.dry_run:
         # rehearsal only: no captcha spend, no proxy traffic, no account
@@ -173,7 +179,13 @@ async def _signup(args):
               "(captcha pre-solve skipped)")
         preflight = None
     else:
-        preflight = await solve_signup_clearance()
+        try:
+            preflight = await solve_signup_clearance()
+        except ClearanceUnavailableError as exc:
+            _report_no_clearance("signup", exc)
+            registrations.set_error(reg_id, f"captcha pre-solve failed: {exc}")
+            conn.close()
+            return 1
 
     async with BrowserManager(headless=False, timeout_ms=30000) as manager:
         session_kwargs = {}
@@ -227,12 +239,12 @@ def cmd_workflow_run(args) -> int:
     setup_console_logging()
 
     async def run():
-        from .px import solve_signup_clearance
+        from .px import ClearanceUnavailableError, solve_signup_clearance
         from .driver import OSFormDriver
         from .workflow import RegistrationWorkflow, generate_password
         from roblox.username import UsernameValidator, find_available
         from browser.manager import BrowserManager
-        from fleet.engine import WorkflowEngine
+        from fleet.engine import WorkflowEngine, WorkflowState
 
         conn = connect(args.db)
         runs = WorkflowRunStore(conn)
@@ -284,7 +296,14 @@ def cmd_workflow_run(args) -> int:
                   "(captcha pre-solve skipped)")
             preflight = None
         else:
-            preflight = await solve_signup_clearance()
+            try:
+                preflight = await solve_signup_clearance()
+            except ClearanceUnavailableError as exc:
+                _report_no_clearance("workflow", exc)
+                await runs.set_status(resume_id or run_id, WorkflowState.FAILED,
+                                      blocked_reason=str(exc))
+                conn.close()
+                return 1
 
         async with BrowserManager(headless=False, timeout_ms=30000) as manager:
             session_kwargs = {}

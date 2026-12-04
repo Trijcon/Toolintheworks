@@ -1,8 +1,12 @@
 # VPS deployment
 
-The signup workflow runs on a VPS without anyone at a keyboard: Roblox only
-ever sees your **residential proxy IP**, never the VPS's datacenter IP, and
-the press-and-hold challenge is solved server-side before the page loads.
+The signup workflow runs on a VPS without anyone at a keyboard. The browser
+session - the page loads and the signup itself - goes through your
+**residential proxy IP**, never the VPS's datacenter IP, and the
+press-and-hold challenge is solved server-side before the page loads. (Only
+two things use the VPS's own address: the captcha service's API and
+Roblox's public username-availability check.) If the captcha solve fails,
+the run stops before the signup page is ever loaded.
 
 ## Requirements
 

@@ -7,9 +7,13 @@ the session setup needed to load the signup form clean:
     {"proxy": {...}, "user_agent": "...", "cookies": [...]}
 
 The browser session must be created with this exact proxy and UA (clearance
-is bound to both). Returns None when unconfigured; logs and returns None
-when the solve fails - the caller proceeds without clearance and the
-workflow's human_verification step handles whatever appears.
+is bound to both).
+
+Not configured -> returns None: a caller running where a person could
+handle a challenge may continue without clearance.
+Configured but the solve failed -> raises ClearanceUnavailableError. The
+caller must stop: continuing would load the signup from this machine's
+own IP, which is exactly what the proxy was configured to avoid.
 """
 
 import logging
@@ -27,11 +31,17 @@ logger = logging.getLogger(__name__)
 SIGNUP_URL = "https://www.roblox.com/createaccount"
 
 
-async def solve_signup_clearance(signup_url: str = SIGNUP_URL) -> dict | None:
-    """Solve PX for the signup page; returns session setup or None.
+class ClearanceUnavailableError(RuntimeError):
+    """The solver is configured but produced no clearance."""
 
-    Returns: {"proxy": <playwright proxy dict>, "user_agent": str,
-              "cookies": [...]}
+
+async def solve_signup_clearance(signup_url: str = SIGNUP_URL) -> dict | None:
+    """Solve PX for the signup page.
+
+    Returns {"proxy": <playwright proxy dict>, "user_agent": str,
+    "cookies": [...]} on success, or None when the solver is not
+    configured. Raises ClearanceUnavailableError when it is configured
+    but the solve failed.
     """
     load_dotenv()
     api_key = os.environ.get("CAPZY_API_KEY", "").strip()
@@ -54,8 +64,9 @@ async def solve_signup_clearance(signup_url: str = SIGNUP_URL) -> dict | None:
     try:
         solution = await client.solve_perimeterx(signup_url, proxy=pw_proxy)
     except Exception as exc:
-        logger.warning("PX pre-solve failed (%s); continuing without clearance", exc)
-        return None
+        logger.warning("PX pre-solve failed (%s)", exc)
+        raise ClearanceUnavailableError(
+            f"PerimeterX solve failed ({exc})") from exc
 
     logger.info("PX pre-solve: solved (%d cookies)", len(solution.cookies))
     return {

@@ -6,7 +6,7 @@ import urllib.error
 
 import pytest
 
-from app.px import solve_signup_clearance
+from app.px import ClearanceUnavailableError, solve_signup_clearance
 from captcha.capzy_client import CapzyClient
 
 READY = {
@@ -87,9 +87,14 @@ def test_fresh_session_id_generated(isolated):
     assert "session-testsession1" not in login  # rotated
 
 
-def test_solve_failure_returns_none(isolated):
+def test_solve_failure_raises_so_the_caller_stops(isolated):
+    """A configured solver that fails must not degrade into an unprotected
+    attempt from the machine's own IP."""
     isolated.setenv("CAPZY_API_KEY", "capzy_test")
     isolated.setenv("PROXY_URL", PROXY_URL)
     make_client(isolated, [urllib.error.HTTPError("u", 502, "bad gateway", None, None)])
 
-    assert asyncio.run(solve_signup_clearance()) is None
+    with pytest.raises(ClearanceUnavailableError) as excinfo:
+        asyncio.run(solve_signup_clearance())
+
+    assert "502" in str(excinfo.value)

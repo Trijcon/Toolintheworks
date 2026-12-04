@@ -119,6 +119,7 @@ class World:
     def __init__(self):
         self.driver = FakeCliDriver()
         self.solves = 0
+        self.solve_error = None            # set to make the captcha solve fail
         self.signed_in_as = SimpleNamespace(username="someone", user_id=42)
         self.confirmed = 0
 
@@ -131,6 +132,8 @@ def world(tmp_path, monkeypatch):
 
     async def solve():
         w.solves += 1
+        if w.solve_error is not None:
+            raise w.solve_error
         return {"proxy": {"server": "http://proxy.example:8080"},
                 "user_agent": "SolverUA/1.0",
                 "cookies": [{"name": "_px3", "value": "tok", "domain": ".roblox.com", "path": "/"}]}
@@ -261,6 +264,40 @@ def test_preflight_failure_stops_before_any_spend(world, monkeypatch, capsys):
     assert registrations.list_active() == [] and accounts.list() == []
     conn.close()
     assert "preflight failed" in capsys.readouterr().err
+
+
+def test_failed_captcha_solve_stops_before_any_signup_attempt(world, capsys):
+    """Without clearance the form would load from this machine's own IP -
+    the one thing the proxy was configured to prevent."""
+    from app.px import ClearanceUnavailableError
+
+    world.solve_error = ClearanceUnavailableError("PerimeterX solve failed (HTTP Error 502)")
+    assert run_cli(world, "run", "signup") == 1
+
+    assert world.driver.open_count == 0                 # the form was never loaded
+    assert world.driver.submit_count == 0
+    conn, _, accounts = stores(world)
+    run, recorded = asyncio.run(WorkflowRunStore(conn).get_run(1)), accounts.list()
+    conn.close()
+    assert recorded == []
+    assert run["status"] == "failed" and "502" in run["blocked_reason"]
+    err = capsys.readouterr().err
+    assert "stopping before any signup attempt" in err and "own IP" in err
+
+
+def test_signup_command_also_stops_when_the_solve_fails(world, capsys):
+    from app.px import ClearanceUnavailableError
+
+    world.solve_error = ClearanceUnavailableError("PerimeterX solve failed (timeout)")
+    assert cli.main(["signup", "--db", world.db]) == 1
+
+    assert world.driver.open_count == 0
+    conn, registrations, accounts = stores(world)
+    record, recorded = registrations.get(1), accounts.list()
+    conn.close()
+    assert recorded == []
+    assert record["state"] == "failed" and "pre-solve failed" in record["error"]
+    assert "stopping before any signup attempt" in capsys.readouterr().err
 
 
 def test_resume_reruns_the_whole_flow_with_the_same_identity(world, capsys):
