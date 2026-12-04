@@ -9,6 +9,7 @@ mystery.
 import asyncio
 import os
 import random
+import re
 import sys
 import time
 from pathlib import Path
@@ -66,14 +67,18 @@ async def human_mouse_wiggle(page, steps=6):
         y += random.randint(-40, 40)
         page_x = max(10, min(1270, x))
         page_y = max(10, min(710, y))
-        pos = await page.evaluate(
-            """(p) => {
-                const offX = (window.outerWidth - window.innerWidth) / 2;
-                const chromeTop = window.outerHeight - window.innerHeight - offX;
-                return {x: window.screenX + offX + p.x, y: window.screenY + chromeTop + p.y};
-            }""",
-            {"x": page_x, "y": page_y},
-        )
+        try:
+            pos = await page.evaluate(
+                """(p) => {
+                    const offX = (window.outerWidth - window.innerWidth) / 2;
+                    const chromeTop = window.outerHeight - window.innerHeight - offX;
+                    return {x: window.screenX + offX + p.x, y: window.screenY + chromeTop + p.y};
+                }""",
+                {"x": page_x, "y": page_y},
+            )
+        except Exception:
+            await page.wait_for_timeout(600)  # navigation destroyed the context; skip a step
+            continue
         pyautogui.moveTo(int(pos["x"]), int(pos["y"]), duration=random.uniform(0.3, 0.6))
         time.sleep(random.uniform(0.3, 0.7))
 
@@ -201,12 +206,20 @@ async def main():
     # is solved server-side BEFORE navigation; the browser then runs
     # through that same residential proxy wearing the solver's UA, with
     # the clearance cookies seeded - the press-and-hold never appears.
-    # Without them, the walk falls back to the manual press-and-hold.
+    # With PROXY_URL only: fresh residential IP, but the hold is done
+    # MANUALLY if the challenge appears (MANUAL_HOLD=1).
     proxy_url = os.environ.get("PROXY_URL", "").strip()
     capzy_key = resolve_capzy_key()
-    px_mode = bool(proxy_url and capzy_key)
-    proxy_entry = parse_proxy_url(proxy_url) if px_mode else None
-    if not px_mode:
+    manual_hold = os.environ.get("MANUAL_HOLD", "").strip() == "1"
+    px_mode = bool(proxy_url and capzy_key and not manual_hold)
+    proxy_entry = None
+    if proxy_url:
+        # fresh sticky-session id each run -> fresh residential exit IP
+        fresh_suffix = "".join(random.choices("abcdefghijklmnopqrstuvwxyzABCDEF0123456789", k=10))
+        fresh_url = re.sub(r"session-[A-Za-z0-9]+", f"session-{fresh_suffix}", proxy_url)
+        proxy_entry = parse_proxy_url(fresh_url)
+        print(f"[proxy] fresh session: {fresh_suffix}")
+    if not px_mode and not manual_hold:
         print("[px] CAPZY_API_KEY/PROXY_URL not both set - manual hold fallback")
 
     check = await find_available(UsernameValidator(), max_attempts=15)
@@ -228,8 +241,9 @@ async def main():
 
     async with BrowserManager(headless=False, timeout_ms=30000) as mgr:
         session_kwargs = {}
-        if px_mode and solution:
+        if proxy_entry:
             session_kwargs["proxy"] = as_playwright(proxy_entry)
+        if px_mode and solution:
             session_kwargs["user_agent"] = solution["user_agent"]
         session = await mgr.new_session(**session_kwargs)
         page = await session.new_page()
@@ -246,7 +260,17 @@ async def main():
         await page.wait_for_timeout(6000)
         await human_mouse_wiggle(page, steps=6)
         print("[warm-up] homepage dwell done")
-        await page.goto(SIGNUP_URL, wait_until="load")
+        for attempt in range(3):
+            try:
+                await page.goto(SIGNUP_URL, wait_until="load")
+                break
+            except Exception as exc:
+                print(f"[nav] attempt {attempt + 1} failed: {exc}")
+                await page.wait_for_timeout(3000)
+        else:
+            print("[nav] kept failing")
+            await session.close()
+            return
         await page.wait_for_selector("#signup-username", state="visible", timeout=30000)
 
         for title_part in ("Roblox", "Chromium", "Chrome"):
@@ -381,7 +405,35 @@ async def main():
                     }"""
                 )
                 print("[hold] geometric fallback (modal center)")
-            if hold:
+            if manual_hold:
+                print()
+                print("=" * 64)
+                print("YOUR TURN! Press and hold the button until it clears.")
+                print("The script watches for up to 5 minutes.")
+                print("=" * 64)
+                final_state = None
+                for _ in range(150):
+                    await page.wait_for_timeout(2000)
+                    final_state = await page.evaluate(
+                        """() => ({
+                            gone: !/verify you're human|press and hold|try again/i.test(document.documentElement.innerText),
+                            errors: Array.from(document.querySelectorAll('span,div'))
+                                .filter(e => e.childElementCount === 0 && e.offsetParent !== null)
+                                .map(e => (e.textContent||'').trim())
+                                .filter(t => /error|invalid|already|taken/i.test(t)).slice(0, 4),
+                            url: location.href,
+                        })"""
+                    )
+                    if final_state.get("gone") or "/createaccount" not in final_state.get("url", ""):
+                        break
+                await page.screenshot(path="manual_hold_after.png")
+                print("=" * 64)
+                print("OUTCOME:")
+                print("  challenge cleared:", final_state.get("gone"))
+                print("  errors:", final_state.get("errors"))
+                print("  URL:", final_state.get("url"))
+                print("=" * 64)
+            elif hold:
                 off = await page.evaluate(
                     """() => {
                         const offX = (window.outerWidth - window.innerWidth) / 2;
