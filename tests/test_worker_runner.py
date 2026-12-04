@@ -111,3 +111,75 @@ def test_worker_cli_shows_its_startup_banner_and_job_results(runner_env):
     assert "Worker starting: 2 handler(s) ['test.echo', 'test.fail_once']" in out
     assert "waiting for jobs" in out
     assert "Job 1 (test.echo) done." in out
+
+
+# -- Redis backend ------------------------------------------------------------
+#
+# No Redis server is needed: the subprocess swaps redis.Redis.from_url for an
+# in-process fakeredis and then runs the real entry point, so the CLI module
+# really is "__main__" - exactly as on a VPS.
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+FAKE_REDIS_WORKER = """
+import runpy, sys
+import fakeredis, redis
+
+fake = fakeredis.FakeRedis(decode_responses=True)
+redis.Redis.from_url = classmethod(lambda cls, *args, **kwargs: fake)
+sys.argv = ["fleet", "worker", "--backend", {backend!r}, "--db", {db!r},
+            "--handlers", {handlers!r}, "--concurrency", "1"]
+runpy.run_module("fleet", run_name="__main__")
+"""
+
+
+def run_until_logged(args: list[str], marker: str, log: Path,
+                     timeout_s: float = 60.0) -> tuple[str, int]:
+    """Run a process with its output going to ``log``; stop it once ``marker``
+    appears (or it exits by itself). Returns (output, exit code)."""
+    with open(log, "w", encoding="utf-8") as stream:
+        proc = subprocess.Popen(args, cwd=str(REPO_ROOT), stdout=stream,
+                                stderr=subprocess.STDOUT)
+        try:
+            deadline = time.time() + timeout_s
+            while proc.poll() is None and time.time() < deadline:
+                if marker in log.read_text(encoding="utf-8", errors="replace"):
+                    break
+                time.sleep(0.2)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+    return log.read_text(encoding="utf-8", errors="replace"), proc.returncode
+
+
+def test_worker_cli_announces_the_queue_without_its_password(tmp_path):
+    """`python -m fleet` runs the CLI as "__main__": its logger must still be
+    one of the packages shown at INFO, or the queue line is dropped (it was,
+    on the first real VPS run). The URL's password must be masked."""
+    snippet = FAKE_REDIS_WORKER.format(
+        backend="redis://:s3cret-pw@127.0.0.1:6379/0",
+        db=str(tmp_path / "unused.db"), handlers=HANDLERS_SPEC)
+
+    out, _ = run_until_logged([sys.executable, "-c", snippet], "Worker starting",
+                              tmp_path / "worker.log")
+
+    assert "Connected to queue redis://***@127.0.0.1:6379/0" in out
+    assert "Worker starting: 2 handler(s)" in out
+    assert "s3cret-pw" not in out
+
+
+def test_worker_cli_unreachable_redis_exits_1_without_echoing_the_password(tmp_path):
+    out, code = run_until_logged(
+        [sys.executable, "-m", "fleet", "worker",
+         "--backend", "redis://:s3cret-pw@127.0.0.1:1/0",   # nothing listens on port 1
+         "--handlers", HANDLERS_SPEC],
+        "Could not connect", tmp_path / "worker.log")
+
+    assert code == 1
+    assert "Could not connect to Redis" in out
+    assert "s3cret-pw" not in out

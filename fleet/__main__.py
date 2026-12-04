@@ -23,7 +23,10 @@ from .jobs import JobSpec
 from .store import JobStore
 from .worker_runner import run_worker_forever
 
-logger = logging.getLogger(__name__)
+# `python -m fleet` runs this file as "__main__": getLogger(__name__) would
+# sit outside the packages setup_console_logging() shows at INFO, and the
+# "Connected to queue" line was silently dropped.
+logger = logging.getLogger("fleet.__main__")
 
 
 def _status(store: JobStore) -> int:
