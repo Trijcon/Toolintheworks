@@ -24,6 +24,7 @@ pyautogui.FAILSAFE = True
 from browser.manager import BrowserManager
 from captcha.capzy_client import CapzyClient
 from captcha.capzy_client import resolve_api_key as resolve_capzy_key
+from dotenv import load_dotenv
 from fleet.proxies import _parse_proxy as parse_proxy_url
 from fleet.proxies import as_playwright
 from roblox.username import UsernameValidator, find_available
@@ -195,6 +196,7 @@ async def verified_type(page, sel: str, text: str, label: str, step: int) -> tup
 
 
 async def main():
+    load_dotenv()  # must run BEFORE reading any env var
     # PX PRE-SOLVE MODE: with CAPZY_API_KEY + PROXY_URL set, the challenge
     # is solved server-side BEFORE navigation; the browser then runs
     # through that same residential proxy wearing the solver's UA, with
@@ -207,8 +209,14 @@ async def main():
     if not px_mode:
         print("[px] CAPZY_API_KEY/PROXY_URL not both set - manual hold fallback")
 
+    check = await find_available(UsernameValidator(), max_attempts=15)
+    username = check.username
+    print(f"pre-validated username: {username}")
+
     solution = None
     if px_mode:
+        # Solve LAST, right before browser launch: _px3 clearance rotates
+        # every ~60s, so freshness matters.
         print("[px] solving PerimeterX via Capzy (through your proxy)...")
         client = CapzyClient(api_key=capzy_key)
         px = await client.solve_perimeterx(
@@ -216,10 +224,6 @@ async def main():
         )
         solution = {"cookies": px.cookies, "user_agent": px.user_agent}
         print(f"[px] solved: {len(px.cookies)} clearance cookies")
-
-    check = await find_available(UsernameValidator(), max_attempts=15)
-    username = check.username
-    print(f"pre-validated username: {username}")
     shot_dir.mkdir(exist_ok=True)
 
     async with BrowserManager(headless=False, timeout_ms=30000) as mgr:

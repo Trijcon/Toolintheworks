@@ -36,12 +36,25 @@ DEFAULT_BASE_URL = "https://api.capzy.ai"
 
 
 class UrllibTransport:
-    """JSON POST via urllib off the event loop's thread."""
+    """JSON POST via urllib off the event loop's thread.
+
+    Sends a browser User-Agent: api.capzy.ai sits behind Cloudflare and
+    403s the default python-urllib UA.
+    """
+
+    BROWSER_UA = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
 
     async def post_json(self, url: str, payload: dict, timeout_s: float = 30.0) -> dict:
         def request() -> dict:
             data = json.dumps(payload).encode("utf-8")
-            req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+            req = urllib.request.Request(
+                url,
+                data=data,
+                headers={"Content-Type": "application/json", "User-Agent": self.BROWSER_UA},
+            )
             with urllib.request.urlopen(req, timeout=timeout_s) as response:
                 return json.loads(response.read().decode("utf-8"))
 
