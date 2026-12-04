@@ -7,6 +7,7 @@ mystery.
 """
 
 import asyncio
+import os
 import random
 import sys
 import time
@@ -21,6 +22,10 @@ import pygetwindow
 pyautogui.FAILSAFE = True
 
 from browser.manager import BrowserManager
+from captcha.capzy_client import CapzyClient
+from captcha.capzy_client import resolve_api_key as resolve_capzy_key
+from fleet.proxies import _parse_proxy as parse_proxy_url
+from fleet.proxies import as_playwright
 from roblox.username import UsernameValidator, find_available
 from webauthn_silencer import attach_virtual_authenticator
 
@@ -190,15 +195,44 @@ async def verified_type(page, sel: str, text: str, label: str, step: int) -> tup
 
 
 async def main():
+    # PX PRE-SOLVE MODE: with CAPZY_API_KEY + PROXY_URL set, the challenge
+    # is solved server-side BEFORE navigation; the browser then runs
+    # through that same residential proxy wearing the solver's UA, with
+    # the clearance cookies seeded - the press-and-hold never appears.
+    # Without them, the walk falls back to the manual press-and-hold.
+    proxy_url = os.environ.get("PROXY_URL", "").strip()
+    capzy_key = resolve_capzy_key()
+    px_mode = bool(proxy_url and capzy_key)
+    proxy_entry = parse_proxy_url(proxy_url) if px_mode else None
+    if not px_mode:
+        print("[px] CAPZY_API_KEY/PROXY_URL not both set - manual hold fallback")
+
+    solution = None
+    if px_mode:
+        print("[px] solving PerimeterX via Capzy (through your proxy)...")
+        client = CapzyClient(api_key=capzy_key)
+        px = await client.solve_perimeterx(
+            SIGNUP_URL, proxy=as_playwright(proxy_entry)
+        )
+        solution = {"cookies": px.cookies, "user_agent": px.user_agent}
+        print(f"[px] solved: {len(px.cookies)} clearance cookies")
+
     check = await find_available(UsernameValidator(), max_attempts=15)
     username = check.username
     print(f"pre-validated username: {username}")
     shot_dir.mkdir(exist_ok=True)
 
     async with BrowserManager(headless=False, timeout_ms=30000) as mgr:
-        session = await mgr.new_session()
+        session_kwargs = {}
+        if px_mode and solution:
+            session_kwargs["proxy"] = as_playwright(proxy_entry)
+            session_kwargs["user_agent"] = solution["user_agent"]
+        session = await mgr.new_session(**session_kwargs)
         page = await session.new_page()
         await attach_virtual_authenticator(page)
+        if px_mode and solution:
+            await session.context.add_cookies(solution["cookies"])
+            print("[px] clearance cookies seeded into context")
         # SESSION-GRAPH WARM-UP: land on the homepage, dwell, move the
         # mouse - PX scores page order and dwell times, and a session that
         # jumps straight to signup looks synthetic.
