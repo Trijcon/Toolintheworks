@@ -28,12 +28,17 @@ TERMINAL_STATUSES = (STATUS_DONE, STATUS_EXHAUSTED, STATUS_FAILED)
 
 @dataclass(frozen=True)
 class JobSpec:
-    """Definition of a job to enqueue: kind, payload, and policy."""
+    """Definition of a job to enqueue: kind, payload, and policy.
+
+    ``runs_on`` routes the job to a specific worker environment (e.g.
+    ``"vps"`` or ``"local-chrome"``). Empty means any worker may claim it.
+    """
 
     kind: str
     payload: dict = field(default_factory=dict)
     max_attempts: int = 3
     timeout_s: float = 60.0
+    runs_on: str = ""
 
     def __post_init__(self):
         if not self.kind:

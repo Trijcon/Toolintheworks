@@ -54,15 +54,26 @@ async def find_username_job(payload: dict) -> dict:
 async def login_account_job(payload: dict) -> dict:
     """Log into Roblox (resuming saved cookies when possible) and persist state.
 
-    Payload keys: username (or email), password; optional state_path and
-    captcha_token (pre-solved token is not yet wired - a challenge raises
-    LoginBlockedError and the job fails/retries per policy).
+    Payload keys: username (or email) + password DIRECTLY, or preferably
+    ``credential_ref: "default"`` which resolves credentials from
+    ROBLOX_USERNAME/EMAIL + ROBLOX_PASSWORD in the environment at runtime -
+    so secrets never travel inside job payloads or sit in the ledger.
+    Optional: state_path (per-identity cookie file).
     """
     username = (payload.get("username") or payload.get("email") or "").strip()
     password = payload.get("password") or ""
+    credential_ref = payload.get("credential_ref")
+    if credential_ref:
+        if credential_ref != "default":
+            return {"status": "error", "error": f"unknown credential_ref {credential_ref!r}"}
+        from config import load_credentials
+
+        creds = load_credentials()
+        username = username or creds.username or creds.email
+        password = password or creds.password
     state_path = payload.get("state_path", DEFAULT_STATE_PATH)
     if not username or not password:
-        return {"status": "error", "error": "payload needs username/email and password"}
+        return {"status": "error", "error": "no credentials: pass username/password or credential_ref"}
 
     config = load_browser_config()
     async with BrowserManager(

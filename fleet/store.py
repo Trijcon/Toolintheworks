@@ -39,7 +39,10 @@ CREATE TABLE IF NOT EXISTS jobs (
     result TEXT,
     created_at REAL NOT NULL,
     started_at REAL,
-    finished_at REAL
+    finished_at REAL,
+    lease_expires_at REAL,
+    worker_id TEXT,
+    runs_on TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs (status);
 """
@@ -54,6 +57,15 @@ class JobStore:
             self._conn.row_factory = sqlite3.Row
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.executescript(_SCHEMA)
+            # migrate pre-lease databases
+            columns = {row[1] for row in self._conn.execute("PRAGMA table_info(jobs)")}
+            for col, decl in (
+                ("lease_expires_at", "REAL"),
+                ("worker_id", "TEXT"),
+                ("runs_on", "TEXT"),
+            ):
+                if col not in columns:
+                    self._conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
             self._conn.commit()
         except sqlite3.Error as exc:
             raise StoreError(f"Could not open job store at {path!r}: {exc}") from exc
@@ -67,25 +79,35 @@ class JobStore:
     def enqueue(self, spec: JobSpec) -> int:
         """Insert a queued job; return its id."""
         cur = self._conn.execute(
-            "INSERT INTO jobs (kind, payload, max_attempts, timeout_s, created_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (spec.kind, json.dumps(spec.payload), spec.max_attempts, spec.timeout_s, now()),
+            "INSERT INTO jobs (kind, payload, max_attempts, timeout_s, runs_on, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (spec.kind, json.dumps(spec.payload), spec.max_attempts, spec.timeout_s,
+             spec.runs_on, now()),
         )
         self._conn.commit()
         return cur.lastrowid
 
-    def claim_next(self) -> Job | None:
-        """Atomically claim the oldest runnable queued job, or return None."""
+    def claim_next(
+        self, worker_id: str | None = None, lease_s: float = 60.0, env: str = ""
+    ) -> Job | None:
+        """Atomically claim the oldest runnable job this environment may run.
+
+        A job matches when its runs_on tag is empty (any environment) or
+        equals ``env``. The claim records a lease (owner + expiry) so a
+        reaper can detect and requeue jobs abandoned by dead workers.
+        """
         ts = now()
         cur = self._conn.execute(
-            "UPDATE jobs SET status = ?, attempts = attempts + 1, started_at = ? "
+            "UPDATE jobs SET status = ?, attempts = attempts + 1, started_at = ?, "
+            "worker_id = ?, lease_expires_at = ? "
             "WHERE id = ("
             "  SELECT id FROM jobs"
             "  WHERE status = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?)"
+            "    AND (runs_on IS NULL OR runs_on = '' OR runs_on = ?)"
             "  ORDER BY id LIMIT 1"
             ") "
             "RETURNING id, kind, payload, attempts, max_attempts, timeout_s",
-            (STATUS_RUNNING, ts, STATUS_QUEUED, ts),
+            (STATUS_RUNNING, ts, worker_id, ts + lease_s, STATUS_QUEUED, ts, env),
         )
         row = cur.fetchone()
         self._conn.commit()
@@ -100,6 +122,26 @@ class JobStore:
             max_attempts=row["max_attempts"],
             timeout_s=row["timeout_s"],
         )
+
+    def renew_lease(self, job_id: int, worker_id: str, lease_s: float) -> bool:
+        """Extend the lease on a running job; False when lost or not ours."""
+        cur = self._conn.execute(
+            "UPDATE jobs SET lease_expires_at = ? "
+            "WHERE id = ? AND worker_id = ? AND status = ?",
+            (now() + lease_s, job_id, worker_id, STATUS_RUNNING),
+        )
+        self._conn.commit()
+        return cur.rowcount > 0
+
+    def reap_expired(self) -> int:
+        """Requeue running jobs whose lease expired (dead workers)."""
+        cur = self._conn.execute(
+            "UPDATE jobs SET status = ?, lease_expires_at = NULL, worker_id = NULL, started_at = NULL "
+            "WHERE status = ? AND lease_expires_at IS NOT NULL AND lease_expires_at < ?",
+            (STATUS_QUEUED, STATUS_RUNNING, now()),
+        )
+        self._conn.commit()
+        return cur.rowcount
 
     def mark_done(self, job_id: int, result) -> None:
         self._conn.execute(
