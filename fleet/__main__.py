@@ -13,6 +13,7 @@ Usage:
 import argparse
 import asyncio
 import json
+import os
 import sys
 
 from .jobs import JobSpec
@@ -34,14 +35,16 @@ def _status(store: JobStore) -> int:
     return 0
 
 
-def _enqueue(store: JobStore, kind: str, payload: str, max_attempts: int, timeout_s: float) -> int:
+def _enqueue(store: JobStore, kind: str, payload: str, max_attempts: int, timeout_s: float,
+             runs_on: str = "") -> int:
     try:
         payload_dict = json.loads(payload) if payload else {}
     except json.JSONDecodeError as exc:
         print(f"Payload is not valid JSON: {exc}", file=sys.stderr)
         return 1
     job_id = store.enqueue(
-        JobSpec(kind=kind, payload=payload_dict, max_attempts=max_attempts, timeout_s=timeout_s)
+        JobSpec(kind=kind, payload=payload_dict, max_attempts=max_attempts,
+                timeout_s=timeout_s, runs_on=runs_on)
     )
     print(f"Enqueued job {job_id} (kind={kind})")
     return 0
@@ -68,6 +71,7 @@ def _worker(args) -> int:
                 lease_s=args.lease,
                 heartbeat_interval_s=args.heartbeat,
                 reap_interval_s=args.reap,
+                env=args.env,
             )
         )
     except KeyboardInterrupt:
@@ -94,6 +98,10 @@ def main(argv: list[str] | None = None) -> int:
     enqueue_parser.add_argument("--payload", default="{}", help="JSON payload for the job.")
     enqueue_parser.add_argument("--max-attempts", type=int, default=3)
     enqueue_parser.add_argument("--timeout-s", type=float, default=60.0)
+    enqueue_parser.add_argument(
+        "--runs-on", default="",
+        help="Environment tag: only workers with --env matching this will run the job.",
+    )
 
     worker_parser = subparsers.add_parser(
         "worker", help="Run a worker process against a shared job store."
@@ -112,6 +120,10 @@ def main(argv: list[str] | None = None) -> int:
     worker_parser.add_argument("--lease", type=float, default=60.0)
     worker_parser.add_argument("--heartbeat", type=float, default=20.0)
     worker_parser.add_argument("--reap", type=float, default=30.0)
+    worker_parser.add_argument(
+        "--env", default=os.environ.get("FLEET_ENV", ""),
+        help="This worker's environment tag (claims jobs whose runs_on is empty or matching).",
+    )
 
     args = parser.parse_args(argv)
 
@@ -127,7 +139,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "status":
             return _status(store)
         if args.command == "enqueue":
-            return _enqueue(store, args.kind, args.payload, args.max_attempts, args.timeout_s)
+            return _enqueue(store, args.kind, args.payload, args.max_attempts,
+                            args.timeout_s, args.runs_on)
         return 1
     finally:
         store.close()

@@ -166,3 +166,48 @@ def test_run_forever_processes_jobs_and_survives_idle(store):
 
     counts = asyncio.run(run())
     assert counts["done"] == 1
+
+
+# -- environment routing ----------------------------------------------------
+
+
+def test_env_tagged_job_skipped_by_other_environments(store):
+    store.enqueue(JobSpec(kind="a", runs_on="vps"))
+    # an empty-env worker must NOT claim it
+    assert store.claim_next(worker_id="w-local", lease_s=60, env="local") is None
+    assert store.claim_next(worker_id="w-none", lease_s=60, env="") is None
+    # a matching worker claims it
+    job = store.claim_next(worker_id="w-vps", lease_s=60, env="vps")
+    assert job is not None
+
+
+def test_untagged_job_claimable_by_any_environment(store):
+    store.enqueue(JobSpec(kind="a"))
+    assert store.claim_next(worker_id="w1", lease_s=60, env="vps") is not None
+
+
+def test_pool_with_env_processes_tagged_jobs(store):
+    async def echo(p):
+        return "ok"
+
+    store.enqueue(JobSpec(kind="echo", runs_on="vps"))
+    pool = WorkerPool(store, handlers={"echo": echo}, concurrency=1, env="vps")
+    counts = asyncio.run(pool.run_until_idle())
+    assert counts["done"] == 1
+
+
+def test_pool_with_wrong_env_leaves_tagged_jobs(store):
+    async def echo(p):
+        return "ok"
+
+    async def run():
+        store.enqueue(JobSpec(kind="echo", runs_on="vps"))
+        pool = WorkerPool(store, handlers={"echo": echo}, concurrency=1, env="local")
+        pool_task = asyncio.create_task(pool.run_until_idle())
+        await asyncio.sleep(1.0)  # pool waits: the job is not for this env
+        await pool.request_stop()
+        await pool_task
+        return store.counts()
+
+    counts = asyncio.run(run())
+    assert counts["queued"] == 1  # job untouched

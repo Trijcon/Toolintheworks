@@ -12,6 +12,7 @@ from .jobs import (
     JobSpec,
     retry_delay_s,
 )
+from .browser_pool import BrowserPool
 from .identities import Identity, IdentityRegistry
 from .proxies import ProxyEntry, ProxyPool, as_playwright
 from .redis_store import RedisJobStore
@@ -21,6 +22,7 @@ from .worker import WorkerPool
 
 __all__ = [
     "FleetError",
+    "BrowserPool",
     "NoProxyAvailableError",
     "StoreError",
     "UnknownJobKindError",

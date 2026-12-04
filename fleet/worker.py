@@ -44,6 +44,7 @@ class WorkerPool:
         lease_s: float = 60.0,
         heartbeat_interval_s: float = 20.0,
         reap_interval_s: float = 30.0,
+        env: str = "",
     ):
         if concurrency < 1:
             raise ValueError(f"concurrency must be >= 1, got {concurrency}.")
@@ -60,6 +61,7 @@ class WorkerPool:
         self.lease_s = lease_s
         self.heartbeat_interval_s = heartbeat_interval_s
         self.reap_interval_s = reap_interval_s
+        self.env = env
         self.stop_event = asyncio.Event()
         self.worker_id = uuid.uuid4().hex[:12]
         self._semaphores: dict[str, asyncio.Semaphore] = {}
@@ -126,7 +128,9 @@ class WorkerPool:
             if self.stop_event.is_set():
                 logger.debug("%s stopping.", name)
                 return
-            job = self.store.claim_next(worker_id=self.worker_id, lease_s=self.lease_s)
+            job = self.store.claim_next(
+                worker_id=self.worker_id, lease_s=self.lease_s, env=self.env
+            )
             if job is None:
                 if not self._forever and self.store.unfinished_count() == 0:
                     logger.debug("%s found no unfinished jobs; exiting.", name)
