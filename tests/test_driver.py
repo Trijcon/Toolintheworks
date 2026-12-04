@@ -18,6 +18,7 @@ import pytest
 from app.driver import OSFormDriver, check_os_input
 from app.signup_flow import (
     step_birthday,
+    step_open_form,
     step_gender,
     step_human_verification,
     step_password,
@@ -92,6 +93,8 @@ class FakeSignupPage:
         self.focused = None                  # selector with keyboard focus
         self.clicks: list[str | None] = []
         self.focus_fallbacks: list[str] = []  # programmatic focus() calls
+        self.goto_waits: list[str] = []       # wait_until of each navigation
+        self.goto_error_once = None           # raise this on the next goto
 
     def locator(self, selector):
         return FakeLocator(self.selects[_nth(selector)])
@@ -102,6 +105,16 @@ class FakeSignupPage:
             (value is not None and o["value"] == value)
             or (index is not None and o["index"] == index)
             or (label is not None and o["label"] == label)))
+
+    async def goto(self, url, wait_until="load"):
+        self.goto_waits.append(wait_until)
+        if self.goto_error_once is not None:
+            self.goto_error_once, error = None, self.goto_error_once
+            raise error
+        self.url = url
+
+    async def wait_for_load_state(self, state=None, timeout=None):
+        return None
 
     async def query_selector(self, selector):
         return object() if selector in self.visible else None
@@ -302,6 +315,41 @@ def settle_after_polls(page: FakeSignupPage, polls: int, change) -> None:
 
 
 FILL_STEPS = (step_birthday, step_username, step_password, step_gender)
+
+
+def test_open_form_does_not_wait_for_slow_assets(fake_os, fast_async_sleep):
+    """Through a residential proxy the load event can take a minute, and the
+    pre-solve's clearance rotates about every 60 s: the first real VPS run
+    reached Sign Up 67 s after the solve. The form is used as soon as it is
+    on screen; a failed navigation is retried."""
+    page = signup_form()
+    page.goto_error_once = RuntimeError("Page.goto: Timeout 30000ms exceeded.")
+
+    assert asyncio.run(step_open_form({"driver": OSFormDriver(page)})).succeeded
+
+    assert page.goto_waits == ["domcontentloaded", "domcontentloaded"]
+    assert page.url == SIGNUP_URL
+
+
+def test_open_form_gives_up_after_three_navigation_failures(fake_os, fast_async_sleep, capsys):
+    page = signup_form()
+    page.goto = _always_failing_navigation()
+
+    result = asyncio.run(step_open_form({"driver": OSFormDriver(page)}))
+
+    assert not result.succeeded and not result.is_permanent     # worth a retry later
+    assert "signup page did not load after 3 attempts" in result.error
+    assert "Timeout" in capsys.readouterr().out                 # each attempt is reported
+
+
+def _always_failing_navigation():
+    calls = []
+
+    async def goto(url, wait_until="load"):
+        calls.append(wait_until)
+        raise RuntimeError("Page.goto: Timeout 30000ms exceeded.")
+
+    return goto
 
 
 def test_signup_steps_fill_the_form_through_the_real_driver(fake_os):

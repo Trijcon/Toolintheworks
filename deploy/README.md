@@ -1,12 +1,18 @@
 # VPS deployment
 
-The signup workflow runs on a VPS without anyone at a keyboard. The browser
-session - the page loads and the signup itself - goes through your
-**residential proxy IP**, never the VPS's datacenter IP, and the
-press-and-hold challenge is solved server-side before the page loads. (Only
-two things use the VPS's own address: the captcha service's API and
-Roblox's public username-availability check.) If the captcha solve fails,
-the run stops before the signup page is ever loaded.
+The signup workflow runs on a VPS. The browser session - the page loads and
+the signup itself - goes through your **residential proxy IP**, never the
+VPS's datacenter IP. (Only two things use the VPS's own address: the captcha
+service's API and Roblox's public username-availability check.) If the
+captcha solve fails, the run stops before the signup page is ever loaded.
+
+**Status (2026-12-04): not hands-off yet.** The captcha service clears the
+page-level check before the page loads, so the signup form opens without a
+challenge and the whole form is filled automatically. In the first real VPS
+run, however, Roblox still showed its press-and-hold **after Sign Up**, and
+the run parked as `blocked` rather than claiming success. Whether that was
+only because the clearance was about a minute old by then is the open
+question (see "Timing" below).
 
 ## Requirements
 
@@ -49,6 +55,15 @@ xvfb-run -a ./.venv/bin/python -m app workflow run signup
   with a timestamp), then the form is filled, Sign Up is clicked, and the
   run waits for Roblox's actual reaction: navigation past the form,
   inline errors, or the press-and-hold
+- One line reports the browser exactly as the site's scripts see it
+  (`browser as the site sees it: UA=... platform=... webdriver=...`)
+
+### Timing
+
+The clearance the captcha service returns rotates roughly every 60
+seconds, so the form is used as soon as it is on screen instead of waiting
+for every asset to load. The log's timestamps between `PX pre-solve:
+solved` and `[driver] submit:` should stay well inside that window.
 
 Exit codes: **0** = account created (confirmed against Roblox's session
 API when possible), **2** = parked at the press-and-hold (`blocked`),

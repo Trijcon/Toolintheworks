@@ -75,6 +75,24 @@ def _report_no_clearance(tag: str, exc: Exception) -> None:
           "this machine's own IP", file=sys.stderr)
 
 
+async def _session_facts(page) -> str:
+    """One line describing the browser exactly as the site's scripts see it
+    (identity, automation flag, sizes): the first thing to compare when a
+    run is challenged."""
+    try:
+        facts = await page.evaluate(
+            "() => ({ua: navigator.userAgent, platform: navigator.platform,"
+            " webdriver: navigator.webdriver,"
+            " screen: `${screen.width}x${screen.height}`,"
+            " view: `${innerWidth}x${innerHeight}`,"
+            " window: `${outerWidth}x${outerHeight}`})")
+        return (f"UA={facts['ua']!r} platform={facts['platform']!r} "
+                f"webdriver={facts['webdriver']} screen={facts['screen']} "
+                f"view={facts['view']} window={facts['window']}")
+    except Exception as exc:
+        return f"(not available: {type(exc).__name__})"
+
+
 def cmd_accounts_list(args) -> int:
     conn, accounts, _, _ = _stores(args)
     accounts_list = accounts.list()
@@ -316,6 +334,8 @@ def cmd_workflow_run(args) -> int:
             if preflight:
                 await session.context.add_cookies(preflight["cookies"])
                 print("[workflow] PX clearance seeded before navigation")
+            print(f"[workflow] browser as the site sees it: "
+                  f"{await _session_facts(driver.page)}")
             ctx = {
                 "driver": driver,
                 "username": username,

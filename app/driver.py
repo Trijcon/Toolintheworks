@@ -207,13 +207,25 @@ class OSFormDriver:
         await self.page.context.add_cookies(cookies)
 
     async def open_signup(self, goto=None) -> None:
+        """Load the signup form without waiting for every last asset.
+
+        Through a residential proxy the page's "load" event can take a
+        minute, while the form is usable seconds after the HTML arrives.
+        That matters: the pre-solve's clearance rotates roughly every 60
+        seconds, so time between the solve and Sign Up is not free.
+        """
         goto = goto or self.page.goto
         for attempt in range(3):
             try:
-                await goto(self.SIGNUP_URL, wait_until="load")
+                await goto(self.SIGNUP_URL, wait_until="domcontentloaded")
                 await self.page.wait_for_selector(
                     "#signup-username", state="visible", timeout=30000
                 )
+                # let the page's scripts finish attaching, but not forever
+                try:
+                    await self.page.wait_for_load_state("load", timeout=10000)
+                except Exception:
+                    pass
                 return
             except Exception as exc:
                 print(f"[driver] navigation attempt {attempt + 1} failed: {exc}")

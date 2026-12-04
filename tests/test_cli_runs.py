@@ -77,6 +77,10 @@ class FakeCliDriver:
     async def screenshot(self, path):
         self.shots.append(path)
 
+    async def evaluate(self, script, arg=None):        # _session_facts()
+        return {"ua": "SolverUA/1.0", "platform": "Linux x86_64", "webdriver": True,
+                "screen": "1280x1024", "view": "1280x720", "window": "1280x807"}
+
     @property
     def page(self):
         return self            # the CLI screenshots driver.page
@@ -200,7 +204,12 @@ def test_real_run_uses_the_precleared_session_and_records_the_account(world, cap
     assert account["password"] == world.driver.password
     # the result is confirmed against Roblox's API, not assumed
     assert world.confirmed == 1
-    assert "verified: session is signed in as someone" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "verified: session is signed in as someone" in out
+    # the log says what the site's scripts see: identity mismatch and the
+    # automation flag are the first things to compare when a run is challenged
+    assert ("browser as the site sees it: UA='SolverUA/1.0' platform='Linux x86_64' "
+            "webdriver=True screen=1280x1024 view=1280x720 window=1280x807") in out
 
 
 def test_press_and_hold_parks_the_run_with_exit_code_2(world, capsys):
