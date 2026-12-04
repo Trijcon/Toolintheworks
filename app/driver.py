@@ -159,14 +159,36 @@ class OSFormDriver:
             return True
         return False
 
-    async def _os_paste(self, sel: str, text: str, tries: int = 3) -> bool:
-        import pyperclip
+    async def _has_focus(self, sel: str) -> bool:
+        return await self.page.evaluate(
+            "(sel) => { const a = document.activeElement;"
+            " return !!a && Array.from(document.querySelectorAll(sel)).includes(a); }",
+            sel,
+        )
 
+    async def _focus_fallback(self, sel: str) -> bool:
+        """A click can miss (hidden A/B template, overlay): focus the visible
+        node directly, as the walk that works does."""
+        return await self.page.evaluate(
+            """(sel) => {
+                const els = Array.from(document.querySelectorAll(sel));
+                const el = els.find(e => e.getBoundingClientRect().width > 0
+                                     && e.offsetParent !== null) || els[0];
+                if (!el || el.disabled || el.readOnly) return false;
+                el.focus();
+                return document.activeElement === el;
+            }""",
+            sel,
+        )
+
+    async def _os_paste(self, sel: str, text: str, tries: int = 3) -> bool:
         for _ in range(tries):
             if await self._os_click(sel, tries=1):
                 time.sleep(0.2)
-                pyperclip.copy(text)
-                _pc().hotkey("ctrl", "v")
+                if not await self._has_focus(sel):
+                    await self._focus_fallback(sel)
+                _pc().copy(text)            # clipboard: pyperclip
+                _pa().hotkey("ctrl", "v")   # keys: pyautogui
                 time.sleep(0.4)
                 value = await self.page.evaluate(
                     f"() => {{ const els = Array.from(document.querySelectorAll('{sel}'));"
@@ -198,11 +220,12 @@ class OSFormDriver:
                 await asyncio.sleep(3)
         raise RuntimeError("signup page did not load after 3 attempts")
 
-    async def set_birthday(self, year: str = "1995", month: str = "January",
-                           day: str = "15") -> None:
-        """Pick month, day and year in the birthday dropdowns.
+    async def set_birthday(self, month: str = "January", day: str = "15",
+                           year: str = "1995") -> None:
+        """Pick month, day and year in the birthday dropdowns, in the order
+        the form shows them.
 
-        Roblox words these options differently per signup variant and
+        Roblox may word these options differently per signup variant and
         locale ("January" vs "Jan" vs "1"), so each dropdown is read first
         and matched by meaning rather than by a hard-coded label.
         """
@@ -253,17 +276,66 @@ class OSFormDriver:
         return await self._os_paste("#signup-username", username)
 
     async def fill_password(self, password: str) -> bool:
-        # single-page variant first, then multi-step (Enter to advance)
-        if await self._os_paste("input[type=password]", password, tries=2):
-            return True
+        """Single-page variant first. The multi-step variant reveals the
+        password only after Enter (or the Continue button) on the username."""
+        if await self._password_on_screen():
+            return await self._os_paste("input[type=password]", password)
         await self.page.evaluate(
             "() => document.querySelector('#signup-username')?.focus()"
         )
         _pa().press("enter")
-        await self.page.wait_for_selector(
-            "input[type=password]", state="visible", timeout=15000
-        )
+        if not await self._wait_password(5.0):
+            continue_button = await self._clickable(
+                ('button[type="submit"]',), r"continue|sign\s*up")
+            if continue_button:
+                await self._os_click(continue_button, tries=1)
+            if not await self._wait_password(10.0):
+                return False
         return await self._os_paste("input[type=password]", password)
+
+    async def _password_on_screen(self) -> bool:
+        return await self.page.evaluate(
+            """() => Array.from(document.querySelectorAll('input[type=password]'))
+                   .some(e => {
+                       const r = e.getBoundingClientRect();
+                       if (r.width <= 0 || r.height <= 0) return false;
+                       const s = getComputedStyle(e);
+                       return s.display !== 'none' && s.visibility !== 'hidden';
+                   })"""
+        )
+
+    async def _wait_password(self, timeout_s: float) -> bool:
+        try:
+            await self.page.wait_for_selector(
+                "input[type=password]", state="visible", timeout=int(timeout_s * 1000))
+        except Exception:
+            return False
+        return True
+
+    async def _clickable(self, selectors: tuple, pattern: str) -> str | None:
+        """The first selector naming an enabled control that is on screen and
+        whose text matches ``pattern`` (a JS regex source); else None."""
+        for sel in selectors:
+            found = await self.page.evaluate(
+                """([sel, pattern]) => {
+                    const re = new RegExp(pattern, 'i');
+                    const onScreen = (e) => {
+                        if (e.disabled) return false;
+                        const r = e.getBoundingClientRect();
+                        if (r.width <= 0 || r.height <= 0) return false;
+                        const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
+                        if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight) return false;
+                        const s = getComputedStyle(e);
+                        return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
+                    };
+                    return Array.from(document.querySelectorAll(sel))
+                        .some(e => onScreen(e) && re.test(e.textContent || ''));
+                }""",
+                [sel, pattern],
+            )
+            if found:
+                return sel
+        return None
 
     async def pick_gender(self) -> None:
         sel = "#FemaleButton" if await self.page.query_selector("#FemaleButton") \
@@ -271,22 +343,35 @@ class OSFormDriver:
         if await self.page.query_selector(sel):
             await self._os_click(sel)
 
-    async def submit(self) -> bool:
+    async def submit(self, polls: int = 40) -> bool:
+        """Click Sign Up with a real mouse click once it is enabled.
+
+        Roblox keeps the button disabled until the form is complete, and a
+        page-side click() is not what a person does - so, as in the walk
+        that works, the click is a real one at the button's screen
+        position. The page-side click is only the fallback.
+        """
         # remember the error-looking text already on screen: after the
         # click only NEW text counts (the idle form has its own copy)
         self._error_baseline = await self._visible_error_text()
-        clicked = await self.page.evaluate(
-            """() => {
-                const visible = Array.from(document.querySelectorAll('button'))
-                    .filter(b => b.offsetParent !== null && !b.disabled);
-                const b = visible.find(x => x.id === 'signup-button')
-                       || visible.find(x => /sign up/i.test(x.textContent||''));
-                if (b) { const t = (b.textContent||'').trim().slice(0,30); b.click(); return t; }
-                return null;
-            }"""
-        )
-        print(f"[driver] submit: {clicked}")
-        return clicked is not None
+        for _ in range(polls):
+            target = await self._clickable(
+                ("#signup-button", 'button[type="submit"]'), r"sign\s*up")
+            if target:
+                break
+            await asyncio.sleep(0.5)
+        else:
+            print("[driver] submit: Sign Up button never became enabled")
+            return False
+        if await self._os_click(target, tries=1):
+            how = "real click"
+        else:
+            how = await self.page.evaluate(
+                """(sel) => { const b = document.querySelector(sel);
+                             if (b) b.click();
+                             return b ? 'page click' : null; }""", target)
+        print(f"[driver] submit: {how} on {target}")
+        return how is not None
 
     async def wait_outcome(self, timeout_s: float = 45.0) -> dict:
         """Wait for the site to react to Sign Up and classify the reaction.

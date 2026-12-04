@@ -42,9 +42,10 @@ class StepResult:
     """NOTE: the classmethods must not shadow the field names - a
     classmethod used as a dataclass default silently makes the field
     truthy on every instance (the bug that made transient results look
-    'blocked'). Field `is_blocked` intentionally avoids the clash."""
+    'blocked'). Fields are therefore `succeeded` / `is_blocked` /
+    `is_permanent`; the success factory stays ``StepResult.ok()``."""
 
-    ok: bool = True
+    succeeded: bool = True
     error: str = ""
     is_permanent: bool = False
     is_blocked: bool = False
@@ -56,15 +57,15 @@ class StepResult:
 
     @classmethod
     def transient(cls, error: str) -> "StepResult":
-        return cls(ok=False, error=error)
+        return cls(succeeded=False, error=error)
 
     @classmethod
     def permanent(cls, error: str) -> "StepResult":
-        return cls(ok=False, is_permanent=True, error=error)
+        return cls(succeeded=False, is_permanent=True, error=error)
 
     @classmethod
     def blocked(cls, reason: str) -> "StepResult":
-        return cls(ok=False, is_blocked=True, blocked_reason=reason)
+        return cls(succeeded=False, is_blocked=True, blocked_reason=reason)
 
 
 @dataclass
@@ -172,7 +173,7 @@ class WorkflowEngine:
             except Exception as exc:
                 result = StepResult.transient(f"{type(exc).__name__}: {exc}")
 
-            if result.ok:
+            if result.succeeded:
                 await self.store.set_step(run_id, step.name, StepStatus.SUCCESS,
                                           attempt)
                 logger.info("Step %s: ok", step.name)

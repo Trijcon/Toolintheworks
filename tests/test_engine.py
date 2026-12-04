@@ -276,3 +276,20 @@ def test_engine_logs_each_step_so_a_long_run_is_observable(caplog):
     assert "Step open_form: running (attempt 1)" in caplog.text
     assert "Step open_form: ok" in caplog.text
     assert "Step hold: blocked (press-and-hold required)" in caplog.text
+
+
+def test_step_result_fields_are_plain_values():
+    """A field that shares its name with a classmethod gets that bound
+    method as its default - truthy on EVERY instance. Keep them apart."""
+    import dataclasses
+
+    results = [StepResult.ok(), StepResult.transient("t"),
+               StepResult.permanent("p"), StepResult.blocked("b")]
+
+    for result in results:
+        for spec in dataclasses.fields(StepResult):
+            assert type(getattr(result, spec.name)) in (bool, str), spec.name
+    assert [r.succeeded for r in results] == [True, False, False, False]
+    assert dataclasses.asdict(StepResult.ok()) == {
+        "succeeded": True, "error": "", "is_permanent": False,
+        "is_blocked": False, "blocked_reason": ""}
