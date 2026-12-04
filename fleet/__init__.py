@@ -16,6 +16,7 @@ from .identities import Identity, IdentityRegistry
 from .proxies import ProxyEntry, ProxyPool, as_playwright
 from .redis_store import RedisJobStore
 from .store import JobStore
+from .tools import Tool, ToolRegistry, load_tools
 from .worker import WorkerPool
 
 __all__ = [
@@ -40,4 +41,7 @@ __all__ = [
     "as_playwright",
     "Identity",
     "IdentityRegistry",
+    "Tool",
+    "ToolRegistry",
+    "load_tools",
 ]

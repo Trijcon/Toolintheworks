@@ -1,30 +1,23 @@
 """Redis-backed job store for distributed fleets.
 
 Drop-in replacement for :class:`~fleet.store.JobStore` with the same
-interface, so :class:`~fleet.worker.WorkerPool` (and anything else) runs
-unchanged against either backend:
-
-    local machine:  JobStore("fleet.db")
-    distributed:    RedisJobStore.from_url("redis://vps-host:6379/0")
+interface. All mutations run as Lua scripts, so multi-step transitions
+(claim, enqueue, retry, reap, lease renewal) are atomic across processes
+and machines - an interrupted command can never strand a job.
 
 Data layout (prefix ``fleet:``, configurable via ``prefix=``):
-    ``<p>job:{id}``   JSON blob of the full job record
-    ``<p>ready``      list of job ids ready to claim (FIFO)
-    ``<p>delayed``    zset of job ids, score = earliest retry time
-    ``<p>seq``        id counter
+    ``<p>job:{id}``    JSON blob of the full job record
+    ``<p>ready``       list of job ids ready to claim (FIFO)
+    ``<p>delayed``     zset of job ids, score = earliest retry time
+    ``<p>running``     set of job ids currently claimed (for reaping)
+    ``<p>seq``         id counter
 
-Claiming is atomic across processes and machines via a Lua script (check
-the delayed set for due retries, then pop the ready list, mark running) -
-Redis executes Lua scripts serially, so two workers can never claim the
-same job. ``mark_retry`` schedules the job in the delayed set with its
-backoff; ``counts`` scans the job blobs (fine to tens of thousands of
-jobs; a production deployment at larger scale would keep a status set).
-
-Requires the ``redis`` package (``pip install redis``). Tests run against
-``fakeredis`` - no server needed; point ``from_url`` at a real Redis on
-the VPS for distributed operation.
+Requires the ``redis`` package. Tests run against ``fakeredis`` - no
+server needed; point ``from_url`` at a real Redis on the VPS for
+distributed operation.
 """
 
+import asyncio
 import json
 import time
 
@@ -35,16 +28,14 @@ from .jobs import (
     STATUS_FAILED,
     STATUS_QUEUED,
     STATUS_RUNNING,
-    TERMINAL_STATUSES,
     Job,
     JobSpec,
     now,
 )
 
-# Atomic claim: move any due delayed job to ready, pop one id, mark it
-# running. KEYS: delayed, ready. ARGV: prefix, now, running.
-_CLAIM_LUA = """
-local due = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[2], 'LIMIT', 0, 1)
+# claim: move due delayed jobs to ready, pop one, mark running + lease
+CLAIM_LUA = """
+local due = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', tonumber(ARGV[2]), 'LIMIT', 0, 1)
 if #due > 0 then
     redis.call('ZREM', KEYS[1], due[1])
     redis.call('RPUSH', KEYS[2], due[1])
@@ -58,9 +49,106 @@ local job = cjson.decode(blob)
 job['status'] = ARGV[3]
 job['attempts'] = job['attempts'] + 1
 job['started_at'] = tonumber(ARGV[2])
+job['worker_id'] = ARGV[4]
+job['lease_expires_at'] = tonumber(ARGV[2]) + tonumber(ARGV[5])
+redis.call('SADD', KEYS[3], id)
 local updated = cjson.encode(job)
 redis.call('SET', key, updated)
 return updated
+"""
+
+# enqueue: allocate id, store blob, push to ready - atomic
+ENQUEUE_LUA = """
+local id = redis.call('INCR', KEYS[1] .. 'seq')
+local job = cjson.decode(ARGV[2])
+job['id'] = tonumber(id)
+redis.call('SET', KEYS[1] .. 'job:' .. id, cjson.encode(job))
+redis.call('RPUSH', KEYS[1] .. 'ready', id)
+return id
+"""
+
+# retry: queue the job again with a delay (zset score = ready time)
+RETRY_LUA = """
+local blob = redis.call('GET', KEYS[1] .. 'job:' .. ARGV[2])
+if not blob then return 0 end
+local job = cjson.decode(blob)
+job['status'] = 'queued'
+job['last_error'] = ARGV[3]
+job['next_attempt_at'] = tonumber(ARGV[4])
+job['started_at'] = 0
+redis.call('SET', KEYS[1] .. 'job:' .. ARGV[2], cjson.encode(job))
+redis.call('ZADD', KEYS[2], tonumber(ARGV[4]), ARGV[2])
+redis.call('SREM', KEYS[3], ARGV[2])
+return 1
+"""
+
+# finish: mark done/exhausted/failed and leave the running set
+FINISH_LUA = """
+local blob = redis.call('GET', KEYS[1] .. 'job:' .. ARGV[2])
+if not blob then return 0 end
+local job = cjson.decode(blob)
+job['status'] = ARGV[3]
+job['finished_at'] = tonumber(ARGV[4])
+if ARGV[3] == 'done' then job['result'] = ARGV[5] else job['last_error'] = ARGV[5] end
+redis.call('SET', KEYS[1] .. 'job:' .. ARGV[2], cjson.encode(job))
+redis.call('SREM', KEYS[2], ARGV[2])
+return 1
+"""
+
+# renew: extend the lease if the job is still running and owned by us
+RENEW_LUA = """
+local blob = redis.call('GET', ARGV[1] .. 'job:' .. ARGV[2])
+if not blob then return 0 end
+local job = cjson.decode(blob)
+if job['status'] ~= 'running' or job['worker_id'] ~= ARGV[3] then return 0 end
+job['lease_expires_at'] = tonumber(ARGV[4])
+redis.call('SET', ARGV[1] .. 'job:' .. ARGV[2], cjson.encode(job))
+return 1
+"""
+
+# reap: requeue running jobs whose lease expired
+REAP_LUA = """
+local ids = redis.call('SMEMBERS', KEYS[1])
+local now = tonumber(ARGV[2])
+local reaped = 0
+for _, id in ipairs(ids) do
+    local blob = redis.call('GET', ARGV[1] .. 'job:' .. id)
+    if not blob then
+        redis.call('SREM', KEYS[1], id)
+    else
+        local job = cjson.decode(blob)
+        if job['lease_expires_at'] and tonumber(job['lease_expires_at']) < now then
+            job['status'] = 'queued'
+            job['lease_expires_at'] = 0
+            job['worker_id'] = ''
+            job['started_at'] = 0
+            redis.call('SET', ARGV[1] .. 'job:' .. id, cjson.encode(job))
+            redis.call('SREM', KEYS[1], id)
+            redis.call('RPUSH', KEYS[2], id)
+            reaped = reaped + 1
+        end
+    end
+end
+return reaped
+"""
+
+# requeue all running jobs (graceful stop)
+REQUEUE_RUNNING_LUA = """
+local ids = redis.call('SMEMBERS', KEYS[1])
+local requeued = 0
+for _, id in ipairs(ids) do
+    local blob = redis.call('GET', ARGV[1] .. 'job:' .. id)
+    if blob then
+        local job = cjson.decode(blob)
+        job['status'] = 'queued'
+        job['started_at'] = 0
+        redis.call('SET', ARGV[1] .. 'job:' .. id, cjson.encode(job))
+    end
+    redis.call('SREM', KEYS[1], id)
+    redis.call('RPUSH', KEYS[2], id)
+    requeued = requeued + 1
+end
+return requeued
 """
 
 
@@ -70,7 +158,13 @@ class RedisJobStore:
     def __init__(self, client, prefix: str = "fleet:"):
         self._r = client
         self.prefix = prefix
-        self._claim = self._r.register_script(_CLAIM_LUA)
+        self._claim = self._r.register_script(CLAIM_LUA)
+        self._enqueue = self._r.register_script(ENQUEUE_LUA)
+        self._retry = self._r.register_script(RETRY_LUA)
+        self._finish = self._r.register_script(FINISH_LUA)
+        self._renew = self._r.register_script(RENEW_LUA)
+        self._reap = self._r.register_script(REAP_LUA)
+        self._requeue = self._r.register_script(REQUEUE_RUNNING_LUA)
 
     @classmethod
     def from_url(cls, url: str, prefix: str = "fleet:") -> "RedisJobStore":
@@ -85,45 +179,54 @@ class RedisJobStore:
             raise StoreError(f"Could not connect to Redis at {url!r}: {exc}") from exc
         return cls(client, prefix=prefix)
 
-    # -- internal helpers -------------------------------------------------
+    # -- keys -------------------------------------------------------------
 
-    def _key_job(self, job_id) -> str:
+    def _k_job(self, job_id) -> str:
         return f"{self.prefix}job:{job_id}"
 
-    def _set_job(self, record: dict) -> None:
-        self._r.set(self._key_job(record["id"]), json.dumps(record))
+    def _k_ready(self) -> str:
+        return f"{self.prefix}ready"
+
+    def _k_delayed(self) -> str:
+        return f"{self.prefix}delayed"
+
+    def _k_running(self) -> str:
+        return f"{self.prefix}running"
+
+    def _k_job_prefix(self) -> str:
+        return self.prefix
 
     def _get_record(self, job_id) -> dict | None:
-        blob = self._r.get(self._key_job(job_id))
+        blob = self._r.get(self._k_job(job_id))
         return json.loads(blob) if blob else None
 
     # -- writing ----------------------------------------------------------
 
     def enqueue(self, spec: JobSpec) -> int:
-        job_id = self._r.incr(f"{self.prefix}seq")
         record = {
-            "id": job_id,
             "kind": spec.kind,
             "payload": json.dumps(spec.payload),
             "status": STATUS_QUEUED,
             "attempts": 0,
             "max_attempts": spec.max_attempts,
             "timeout_s": spec.timeout_s,
-            "next_attempt_at": None,
-            "last_error": None,
-            "result": None,
+            "next_attempt_at": 0,
+            "last_error": "",
+            "result": "",
             "created_at": now(),
-            "started_at": None,
-            "finished_at": None,
+            "started_at": 0,
+            "finished_at": 0,
+            "worker_id": "",
+            "lease_expires_at": 0,
         }
-        self._set_job(record)
-        self._r.rpush(f"{self.prefix}ready", job_id)
-        return job_id
+        job_id = self._enqueue(keys=[self.prefix], args=[self.prefix, json.dumps(record)])
+        return int(job_id)
 
-    def claim_next(self) -> Job | None:
+    def claim_next(self, worker_id: str | None = None, lease_s: float = 60.0) -> Job | None:
+        ts = now()
         blob = self._claim(
-            keys=[f"{self.prefix}delayed", f"{self.prefix}ready"],
-            args=[self.prefix, now(), STATUS_RUNNING],
+            keys=[self._k_delayed(), self._k_ready(), self._k_running()],
+            args=[self.prefix, ts, STATUS_RUNNING, worker_id or "", ts + lease_s],
         )
         if not blob:
             return None
@@ -138,65 +241,62 @@ class RedisJobStore:
             timeout_s=record["timeout_s"],
         )
 
-    def mark_done(self, job_id: int, result) -> None:
-        record = self._get_record(job_id)
-        if record is None:
-            return
-        record.update(status=STATUS_DONE, result=json.dumps(result), finished_at=now())
-        self._set_job(record)
+    def renew_lease(self, job_id: int, worker_id: str, lease_s: float) -> bool:
+        return bool(
+            self._renew(keys=[], args=[self.prefix, str(job_id), worker_id, now() + lease_s])
+        )
 
-    def mark_retry(self, job_id: int, error: str, delay_s: float) -> None:
-        record = self._get_record(job_id)
-        if record is None:
-            return
-        next_at = now() + max(delay_s, 0.0)
-        record.update(status=STATUS_QUEUED, last_error=error, next_attempt_at=next_at, started_at=None)
-        self._set_job(record)
-        self._r.zadd(f"{self.prefix}delayed", {job_id: next_at})
-
-    def mark_exhausted(self, job_id: int, error: str) -> None:
-        record = self._get_record(job_id)
-        if record is None:
-            return
-        record.update(status=STATUS_EXHAUSTED, last_error=error, finished_at=now())
-        self._set_job(record)
-
-    def mark_failed(self, job_id: int, error: str) -> None:
-        record = self._get_record(job_id)
-        if record is None:
-            return
-        record.update(status=STATUS_FAILED, last_error=error, finished_at=now())
-        self._set_job(record)
+    def reap_expired(self) -> int:
+        return int(
+            self._reap(keys=[self._k_running(), self._k_ready()], args=[self.prefix, now()])
+        )
 
     def requeue_running(self) -> int:
-        count = 0
-        for key in self._r.scan_iter(f"{self.prefix}job:*"):
-            record = json.loads(self._r.get(key))
-            if record["status"] == STATUS_RUNNING:
-                record["status"] = STATUS_QUEUED
-                record["started_at"] = None
-                self._set_job(record)
-                self._r.rpush(f"{self.prefix}ready", record["id"])
-                count += 1
-        return count
+        return int(
+            self._requeue(keys=[self._k_running(), self._k_ready()], args=[self.prefix])
+        )
+
+    def mark_done(self, job_id: int, result) -> None:
+        self._finish(
+            keys=[self._k_job_prefix(), self._k_running()],
+            args=[self.prefix, str(job_id), STATUS_DONE, now(), json.dumps(result)],
+        )
+
+    def mark_retry(self, job_id: int, error: str, delay_s: float) -> None:
+        self._retry(
+            keys=[self._k_job_prefix(), self._k_delayed(), self._k_running()],
+            args=[self.prefix, str(job_id), error, now() + max(delay_s, 0.0)],
+        )
+
+    def mark_exhausted(self, job_id: int, error: str) -> None:
+        self._finish(
+            keys=[self._k_job_prefix(), self._k_running()],
+            args=[self.prefix, str(job_id), STATUS_EXHAUSTED, now(), error],
+        )
+
+    def mark_failed(self, job_id: int, error: str) -> None:
+        self._finish(
+            keys=[self._k_job_prefix(), self._k_running()],
+            args=[self.prefix, str(job_id), STATUS_FAILED, now(), error],
+        )
 
     # -- reading ----------------------------------------------------------
 
     def get_job(self, job_id: int) -> dict | None:
-        record = self._get_record(job_id)
-        if record is None:
-            return None
-        out = dict(record)
-        return out
+        return self._get_record(job_id)
 
     def counts(self) -> dict[str, int]:
         tally = {status: 0 for status in (STATUS_QUEUED, STATUS_RUNNING, STATUS_DONE, STATUS_EXHAUSTED, STATUS_FAILED)}
         for key in self._r.scan_iter(f"{self.prefix}job:*"):
             record = json.loads(self._r.get(key))
-            if record["status"] in tally:
-                tally[record["status"]] += 1
+            status = record.get("status")
+            if status in tally:
+                tally[status] += 1
         return tally
 
     def unfinished_count(self) -> int:
         counts = self.counts()
         return counts[STATUS_QUEUED] + counts[STATUS_RUNNING]
+
+    def close(self) -> None:
+        pass
