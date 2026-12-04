@@ -95,6 +95,7 @@ def cmd_config_set(args) -> int:
 
 
 async def _signup(args):
+    from .px import solve_signup_clearance
     from .driver import OSFormDriver
     from .workflow import RegistrationWorkflow, generate_password
     from roblox.username import UsernameValidator, find_available
@@ -121,10 +122,19 @@ async def _signup(args):
         reg_id = registrations.create(username)
         print(f"registration #{reg_id}: username {username}")
 
+    preflight = await solve_signup_clearance()
+
     async with BrowserManager(headless=False, timeout_ms=30000) as manager:
-        session = await manager.new_session()
+        session_kwargs = {}
+        if preflight:
+            session_kwargs["proxy"] = preflight["proxy"]
+            session_kwargs["user_agent"] = preflight["user_agent"]
+        session = await manager.new_session(**session_kwargs)
         driver = OSFormDriver(session.pages[0] if session.pages
                               else await session.new_page())
+        if preflight:
+            await session.context.add_cookies(preflight["cookies"])
+            print("[signup] PX clearance seeded before navigation")
         workflow = RegistrationWorkflow(
             registrations, accounts, driver,
             hold_timeout_s=args.hold_timeout,
@@ -141,6 +151,7 @@ def cmd_signup(args) -> int:
 
 
 def cmd_workflow_run(args) -> int:
+    from .px import solve_signup_clearance
     from .driver import OSFormDriver
     from .workflow import RegistrationWorkflow, generate_password
     from roblox.username import UsernameValidator, find_available
@@ -172,10 +183,19 @@ def cmd_workflow_run(args) -> int:
             run_id = await runs.create_run(args.name, ref_id=reg_id)
             print(f"workflow run #{run_id}: username {username}")
 
+        preflight = await solve_signup_clearance()
+
         async with BrowserManager(headless=False, timeout_ms=30000) as manager:
-            session = await manager.new_session()
+            session_kwargs = {}
+            if preflight:
+                session_kwargs["proxy"] = preflight["proxy"]
+                session_kwargs["user_agent"] = preflight["user_agent"]
+            session = await manager.new_session(**session_kwargs)
             driver = OSFormDriver(session.pages[0] if session.pages
                                   else await session.new_page())
+            if preflight:
+                await session.context.add_cookies(preflight["cookies"])
+                print("[workflow] PX clearance seeded before navigation")
             ctx = {
                 "driver": driver,
                 "username": username,

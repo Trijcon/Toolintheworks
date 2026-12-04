@@ -95,6 +95,10 @@ class OSFormDriver:
 
     # -- steps -------------------------------------------------------------
 
+    async def seed_cookies(self, cookies: list) -> None:
+        """Seed PX clearance cookies BEFORE navigation (context-level)."""
+        await self.page.context.add_cookies(cookies)
+
     async def open_signup(self, goto=None) -> None:
         goto = goto or self.page.goto
         for attempt in range(3):
