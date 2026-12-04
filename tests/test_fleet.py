@@ -53,8 +53,9 @@ def test_store_roundtrip_claim_and_done(store):
     assert job.kind == "echo"
     assert job.payload == {"n": 1}
     assert job.attempts == 1
+    assert job.fence  # per-claim fence token present
 
-    store.mark_done(job.id, {"ok": True})
+    store.mark_done(job.id, {"ok": True}, fence=job.fence)
     row = store.get_job(job_id)
     assert row["status"] == "done"
     assert json.loads(row["result"]) == {"ok": True}
@@ -73,8 +74,8 @@ def test_claim_is_fifo_and_exclusive(store):
 
 def test_mark_retry_queues_with_delay(store):
     job_id = store.enqueue(JobSpec(kind="x"))
-    store.claim_next()
-    store.mark_retry(job_id, "boom", delay_s=3600)
+    job = store.claim_next()
+    store.mark_retry(job_id, "boom", delay_s=3600, fence=job.fence)
     row = store.get_job(job_id)
     assert row["status"] == "queued"
     assert row["last_error"] == "boom"
@@ -85,8 +86,8 @@ def test_mark_retry_queues_with_delay(store):
 
 def test_mark_retry_with_zero_delay_is_runnable(store):
     job_id = store.enqueue(JobSpec(kind="x"))
-    store.claim_next()
-    store.mark_retry(job_id, "boom", delay_s=0)
+    job = store.claim_next()
+    store.mark_retry(job_id, "boom", delay_s=0, fence=job.fence)
     again = store.claim_next()
     assert again is not None and again.id == job_id
     assert again.attempts == 2
@@ -94,13 +95,13 @@ def test_mark_retry_with_zero_delay_is_runnable(store):
 
 def test_mark_exhausted_and_failed_are_terminal(store):
     job_id = store.enqueue(JobSpec(kind="x"))
-    store.claim_next()
-    store.mark_exhausted(job_id, "gave up")
+    job = store.claim_next()
+    store.mark_exhausted(job_id, "gave up", fence=job.fence)
     assert store.get_job(job_id)["status"] == "exhausted"
 
     other = store.enqueue(JobSpec(kind="y"))
-    store.claim_next()
-    store.mark_failed(other, "unknown kind")
+    other_job = store.claim_next(worker_id="w-1", lease_s=60)
+    store.mark_failed(other, "unknown kind", fence=other_job.fence)
     assert store.get_job(other)["status"] == "failed"
     assert store.claim_next() is None
 
@@ -119,9 +120,9 @@ def test_counts_and_unfinished(store):
     done_id = store.enqueue(JobSpec(kind="a"))   # id 1
     store.enqueue(JobSpec(kind="b"))             # id 2
     store.enqueue(JobSpec(kind="c"))             # id 3
-    store.claim_next()                            # claims id 1
+    done_job = store.claim_next()                 # claims id 1
     store.claim_next()                            # claims id 2
-    store.mark_done(done_id, None)                # id 1 done
+    store.mark_done(done_id, None, fence=done_job.fence)  # id 1 done
     assert store.unfinished_count() == 2          # id 2 running, id 3 queued
     counts = store.counts()
     assert counts == {"queued": 1, "running": 1, "done": 1, "exhausted": 0, "failed": 0}
@@ -130,7 +131,7 @@ def test_counts_and_unfinished(store):
 def test_store_persists_across_reopen(store, store_path):
     store.enqueue(JobSpec(kind="a"))
     job = store.claim_next()
-    store.mark_done(job.id, 42)
+    store.mark_done(job.id, 42, fence=job.fence)
     store.close()
 
     reopened = JobStore(store_path)

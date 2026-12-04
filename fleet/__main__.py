@@ -85,16 +85,31 @@ def _worker(args) -> int:
     return 0
 
 
+def _open_store(args):
+    """Open the job store: Redis when --backend is given, else SQLite."""
+    if getattr(args, "backend", None):
+        from .redis_store import RedisJobStore
+
+        return RedisJobStore.from_url(args.backend)
+    return JobStore(args.db)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="fleet", description="Fleet job tools.")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     status_parser = subparsers.add_parser("status", help="Show job counts.")
     status_parser.add_argument("db", nargs="?", default="fleet.db", help="Path to the fleet database.")
+    status_parser.add_argument(
+        "--backend", default=None, help="Redis URL for distributed fleets (overrides db)."
+    )
 
     enqueue_parser = subparsers.add_parser("enqueue", help="Add one job.")
     enqueue_parser.add_argument("kind", help="Job kind (must match a registered handler).")
     enqueue_parser.add_argument("db", nargs="?", default="fleet.db", help="Path to the fleet database.")
+    enqueue_parser.add_argument(
+        "--backend", default=None, help="Redis URL for distributed fleets (overrides db)."
+    )
     enqueue_parser.add_argument("--payload", default="{}", help="JSON payload for the job.")
     enqueue_parser.add_argument("--max-attempts", type=int, default=3)
     enqueue_parser.add_argument("--timeout-s", type=float, default=60.0)
@@ -131,9 +146,9 @@ def main(argv: list[str] | None = None) -> int:
         return _worker(args)
 
     try:
-        store = JobStore(args.db)
+        store = _open_store(args)
     except Exception as exc:
-        print(f"Could not open {args.db}: {exc}", file=sys.stderr)
+        print(f"Could not open job store: {exc}", file=sys.stderr)
         return 1
     try:
         if args.command == "status":

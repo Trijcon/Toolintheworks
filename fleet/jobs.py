@@ -60,6 +60,7 @@ class Job:
     attempts: int
     max_attempts: int
     timeout_s: float
+    fence: str = ""  # per-claim ownership token (lease fencing)
 
     @property
     def payload_dict(self) -> dict:

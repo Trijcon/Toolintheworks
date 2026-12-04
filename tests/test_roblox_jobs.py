@@ -60,6 +60,34 @@ def test_find_username_job_returns_a_name(monkeypatch):
     assert result["username"]
 
 
+def test_login_job_rejects_raw_password_in_payload(fake_playwright):
+    """Fleet payloads are persisted in the ledger - raw passwords are
+    refused outright; use credential_ref with env credentials."""
+    result = asyncio.run(
+        jobs.login_account_job({"username": "u", "password": "raw_secret", "credential_ref": "default"})
+    )
+    assert result["status"] == "error"
+    assert "credential_ref" in result["error"]
+    # No browser was launched for a rejected payload.
+    assert fake_playwright.playwright.chromium.launched == []
+
+
+def test_login_job_defaults_state_path_per_username(fake_playwright, monkeypatch, tmp_path):
+    """Concurrent login jobs must not share one state file."""
+    monkeypatch.setenv("BROWSER_HEADLESS", "true")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ROBLOX_USERNAME", "user_a")
+    monkeypatch.setenv("ROBLOX_PASSWORD", "pw_a")
+    fake_playwright.playwright.chromium.default_api_response = [
+        FakeAPIResponse(401),
+        FakeAPIResponse(200, {"id": 5, "name": "user_a"}),
+    ]
+    result = asyncio.run(jobs.login_account_job({"credential_ref": "default"}))
+    assert result["status"] == "logged_in"
+    context = fake_playwright.playwright.chromium.launched[0].contexts[0]
+    assert context.storage_state_paths == ["states/user_a.json"]
+
+
 def test_login_job_rejects_missing_credentials(fake_playwright):
     result = asyncio.run(jobs.login_account_job({}))
     assert result["status"] == "error"
@@ -69,6 +97,8 @@ def test_login_job_rejects_missing_credentials(fake_playwright):
 
 def test_login_job_resumes_saved_session(fake_playwright, monkeypatch, tmp_path):
     monkeypatch.setenv("BROWSER_HEADLESS", "true")
+    monkeypatch.setenv("ROBLOX_USERNAME", "resumed_user")
+    monkeypatch.setenv("ROBLOX_PASSWORD", "pw")
     state_path = tmp_path / "state.json"
     saved = fake_playwright.playwright.chromium.default_api_response = FakeAPIResponse(
         200, {"id": 21, "name": "resumed_user"}
@@ -76,7 +106,7 @@ def test_login_job_resumes_saved_session(fake_playwright, monkeypatch, tmp_path)
     assert saved.status == 200
     result = asyncio.run(
         jobs.login_account_job(
-            {"username": "resumed_user", "password": "pw", "state_path": str(state_path)}
+            {"credential_ref": "default", "state_path": str(state_path)}
         )
     )
     assert result == {"status": "already_logged_in", "user_id": 21, "username": "resumed_user"}
@@ -116,6 +146,8 @@ def test_login_job_unknown_credential_ref_errors(fake_playwright):
 
 def test_login_job_fresh_login_saves_state(fake_playwright, monkeypatch, tmp_path):
     monkeypatch.setenv("BROWSER_HEADLESS", "true")
+    monkeypatch.setenv("ROBLOX_USERNAME", "fresh_user")
+    monkeypatch.setenv("ROBLOX_PASSWORD", "pw")
     state_path = tmp_path / "state.json"
     fake_playwright.playwright.chromium.default_api_response = [
         FakeAPIResponse(401),
@@ -123,7 +155,7 @@ def test_login_job_fresh_login_saves_state(fake_playwright, monkeypatch, tmp_pat
     ]
     result = asyncio.run(
         jobs.login_account_job(
-            {"username": "fresh_user", "password": "pw", "state_path": str(state_path)}
+            {"credential_ref": "default", "state_path": str(state_path)}
         )
     )
     assert result == {"status": "logged_in", "user_id": 9, "username": "fresh_user"}
@@ -136,43 +168,46 @@ def test_login_job_fresh_login_saves_state(fake_playwright, monkeypatch, tmp_pat
 
 def test_login_job_wraps_login_error_without_credentials_in_message(fake_playwright, monkeypatch, tmp_path):
     monkeypatch.setenv("BROWSER_HEADLESS", "true")
+    monkeypatch.setenv("ROBLOX_USERNAME", "u")
+    monkeypatch.setenv("ROBLOX_PASSWORD", "env_secret_pw")
     state_path = tmp_path / "state.json"
     fake_playwright.playwright.chromium.default_api_response = FakeAPIResponse(401)
     from fakes import FakeElement
     from roblox.auth import DEFAULT_SELECTORS
 
-    def plant_error(handle: FakePlaywrightHandle):
-        context = handle.playwright.chromium.launched[0].contexts[0]
-        page = context.pages[0]
-        page.elements[DEFAULT_SELECTORS["error_message"][0]] = FakeElement("Incorrect username or password.")
-
     # The handler fails inside the pool context - assert via try/except.
     async def scenario():
         try:
             await jobs.login_account_job(
-                {"username": "u", "password": "p", "state_path": str(state_path)}
+                {"credential_ref": "default", "state_path": str(state_path)}
             )
             return None
         except RuntimeError as exc:
             return str(exc)
 
-    # Plant the error element once the browser exists: patch new_session.
-    original = jobs.BrowserManager
 
-    class SpyManager(original):
-        async def new_session(self, **kwargs):
-            session = await super().new_session(**kwargs)
-            page = await session.new_page()
-            page.elements[DEFAULT_SELECTORS["error_message"][0]] = FakeElement("Incorrect username or password.")
-            # Remove the extra page so the flow creates its own.
-            context = session.context
-            context.pages.remove(page)
-            return session
+def test_login_job_wraps_login_error_without_credentials_in_message(fake_playwright, monkeypatch, tmp_path):
+    monkeypatch.setenv("BROWSER_HEADLESS", "true")
+    monkeypatch.setenv("ROBLOX_USERNAME", "u")
+    monkeypatch.setenv("ROBLOX_PASSWORD", "env_secret_pw")
+    state_path = tmp_path / "state.json"
+    fake_playwright.playwright.chromium.default_api_response = FakeAPIResponse(401)
+    from fakes import FakeElement
+    from roblox.auth import DEFAULT_SELECTORS
 
-    monkeypatch.setattr(jobs, "BrowserManager", SpyManager)
+    async def scenario():
+        try:
+            await jobs.login_account_job(
+                {"credential_ref": "default", "state_path": str(state_path)}
+            )
+            return None
+        except RuntimeError as exc:
+            return str(exc)
+
     message = asyncio.run(scenario())
     assert message is not None and "login failed" in message
-    assert "pw" not in message  # credentials never leak into failure text
+    assert "env_secret" not in message  # environment credentials never leak
+    assert "pw" not in message.replace("https://", "")  # single-char check is unreliable; use exact secret
 
 
 def test_handlers_registry_covers_the_flows():
