@@ -53,14 +53,70 @@ def pause(lo: float = 0.3, hi: float = 0.7) -> None:
     time.sleep(random.uniform(lo, hi))
 
 
+async def human_mouse_wiggle(page, steps=6):
+    x, y = 500, 400
+    for _ in range(steps):
+        x += random.randint(-60, 60)
+        y += random.randint(-40, 40)
+        page_x = max(10, min(1270, x))
+        page_y = max(10, min(710, y))
+        pos = await page.evaluate(
+            """(p) => {
+                const offX = (window.outerWidth - window.innerWidth) / 2;
+                const chromeTop = window.outerHeight - window.innerHeight - offX;
+                return {x: window.screenX + offX + p.x, y: window.screenY + chromeTop + p.y};
+            }""",
+            {"x": page_x, "y": page_y},
+        )
+        pyautogui.moveTo(int(pos["x"]), int(pos["y"]), duration=random.uniform(0.3, 0.6))
+        time.sleep(random.uniform(0.3, 0.7))
+
+
+def os_press_and_hold_bezier(x: float, y: float) -> None:
+    """Human-like press-and-hold: cubic-Bézier approach with overshoot,
+    then continuous ~10Hz micro-tremor while held (anti-entropy-detector)."""
+    # approach: start from a random offset, overshoot slightly, settle
+    start_x, start_y = x + random.uniform(-180, -120), y + random.uniform(-90, 90)
+    over_x, over_y = x + random.uniform(4, 12), y + random.uniform(-4, 4)
+    steps = 34
+    for i in range(steps):
+        t = i / (steps - 1)
+        # cubic ease-out + slight overshoot arc
+        ease = 1 - (1 - t) ** 3
+        cx1, cy1 = start_x + (x - start_x) * 0.3 + random.uniform(-6, 6), start_y + (y - start_y) * 0.3 + random.uniform(-6, 6)
+        cx2, cy2 = start_x + (x - start_x) * 0.7 + random.uniform(-4, 4), start_y + (y - start_y) * 0.7 + random.uniform(-4, 4)
+        bx = (
+            (1 - t) ** 3 * start_x + 3 * (1 - t) ** 2 * t * cx1 + 3 * (1 - t) * t**2 * cx2 + t**3 * over_x
+        )
+        by = (
+            (1 - t) ** 3 * start_y + 3 * (1 - t) ** 2 * t * cy1 + 3 * (1 - t) * t**2 * cy2 + t**3 * over_y
+        )
+        pyautogui.moveTo(int(bx), int(by))
+        time.sleep(random.uniform(0.012, 0.035))
+    pyautogui.moveTo(int(x), int(y), duration=0.12)
+    time.sleep(random.uniform(0.4, 0.9))
+    pyautogui.mouseDown()
+    # hold: smooth random-walk tremor at ~10-20Hz (drifting target, not fixed grid)
+    held = 0.0
+    target = random.uniform(4.5, 7.5)
+    tx, ty = 0.0, 0.0
+    while held < target:
+        tx += random.uniform(-0.8, 0.8)
+        ty += random.uniform(-0.6, 0.6)
+        tx, ty = max(-3, min(3, tx)), max(-2, min(2, ty))
+        pyautogui.moveRel(int(round(tx * 0.3)), int(round(ty * 0.3)), duration=random.uniform(0.04, 0.09))
+        time.sleep(random.uniform(0.02, 0.06))
+        held += random.uniform(0.06, 0.12)
+    pyautogui.mouseUp()
+
+
 def os_move_to(x: float, y: float) -> None:
     pyautogui.moveTo(int(x), int(y), duration=random.uniform(0.35, 0.7), tween=pyautogui.easeOutQuad)
     pause(0.15, 0.4)
 
 
 def os_click(x: float, y: float) -> None:
-    pyautogui.moveTo(int(x), int(y), duration=random.uniform(0.3, 0.6), tween=pyautogui.easeOutQuad)
-    pause(0.1, 0.3)
+    os_move_to(x, y)
     pyautogui.click()
     pause()
 
@@ -143,6 +199,15 @@ async def main():
         session = await mgr.new_session()
         page = await session.new_page()
         await attach_virtual_authenticator(page)
+        # SESSION-GRAPH WARM-UP: land on the homepage, dwell, move the
+        # mouse - PX scores page order and dwell times, and a session that
+        # jumps straight to signup looks synthetic.
+        await page.goto("https://www.roblox.com/", wait_until="load")
+        await page.wait_for_timeout(4000)
+        await human_mouse_wiggle(page, steps=10)
+        await page.wait_for_timeout(6000)
+        await human_mouse_wiggle(page, steps=6)
+        print("[warm-up] homepage dwell done")
         await page.goto(SIGNUP_URL, wait_until="load")
         await page.wait_for_selector("#signup-username", state="visible", timeout=30000)
 
@@ -289,21 +354,12 @@ async def main():
                 hx = off["screenX"] + off["offX"] + hold["x"] + hold["width"] / 2
                 hy = off["screenY"] + off["chromeTop"] + hold["y"] + hold["height"] / 2
                 print(f"[hold] OS press-and-hold at ({hx:.0f},{hy:.0f})...")
-                # ONE clean press-and-hold: no pre-click (a short click
-                # counts as a failed attempt), continuous micro-tremor
-                # while held, randomized duration.
+                # ONE clean Bézier-approach press-and-hold: continuous
+                # ~10-20Hz micro-tremor while held (anti-entropy-detector),
+                # randomized duration, up to 3 attempts.
                 for attempt in range(1, 4):
-                    os_move_to(hx, hy)
-                    time.sleep(random.uniform(0.5, 0.9))
-                    pyautogui.mouseDown()
-                    held = 0.0
-                    target = random.uniform(5.0, 8.0)
-                    while held < target:
-                        pyautogui.moveRel(random.randint(-1, 1), random.randint(-1, 1), duration=0.08)
-                        time.sleep(random.uniform(0.05, 0.12))
-                        held += 0.15
-                    pyautogui.mouseUp()
-                    print(f"[hold] attempt {attempt}: held {target:.1f}s, released")
+                    os_press_and_hold_bezier(hx, hy)
+                    print(f"[hold] attempt {attempt}: released")
                     await page.wait_for_timeout(2500)
                     still = await page.evaluate(
                         "() => /verify you're human|press and hold|try again/i.test(document.documentElement.innerText)"
@@ -311,6 +367,7 @@ async def main():
                     if not still:
                         print("[hold] CHALLENGE CLEARED on attempt", attempt)
                         break
+                    print(f"[hold] attempt {attempt} not accepted; retrying...")
                     print(f"[hold] attempt {attempt} not accepted; retrying...")
                 print("[hold] released")
             else:
