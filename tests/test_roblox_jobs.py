@@ -84,6 +84,36 @@ def test_login_job_resumes_saved_session(fake_playwright, monkeypatch, tmp_path)
     assert context.storage_state_paths == [str(state_path)]
 
 
+def test_login_job_credential_ref_resolves_from_env(fake_playwright, monkeypatch, tmp_path):
+    """credential_ref='default' resolves credentials from the environment -
+    secrets never travel inside job payloads."""
+    import json as _json
+
+    monkeypatch.setenv("BROWSER_HEADLESS", "true")
+    monkeypatch.setenv("ROBLOX_USERNAME", "env_user")
+    monkeypatch.setenv("ROBLOX_PASSWORD", "env_secret")
+    state_path = tmp_path / "state.json"
+    fake_playwright.playwright.chromium.default_api_response = [
+        FakeAPIResponse(401),
+        FakeAPIResponse(200, {"id": 33, "name": "env_user"}),
+    ]
+    result = asyncio.run(
+        jobs.login_account_job({"credential_ref": "default", "state_path": str(state_path)})
+    )
+    assert result == {"status": "logged_in", "user_id": 33, "username": "env_user"}
+    page = fake_playwright.playwright.chromium.launched[0].contexts[0].pages[0]
+    assert ("#login-username", "env_user") in page.fill_calls
+    assert ("#login-password", "env_secret") in page.fill_calls
+    # credentials never appear in the result dict
+    assert "env_secret" not in _json.dumps(result)
+
+
+def test_login_job_unknown_credential_ref_errors(fake_playwright):
+    result = asyncio.run(jobs.login_account_job({"credential_ref": "nonexistent"}))
+    assert result["status"] == "error"
+    assert "credential_ref" in result["error"]
+
+
 def test_login_job_fresh_login_saves_state(fake_playwright, monkeypatch, tmp_path):
     monkeypatch.setenv("BROWSER_HEADLESS", "true")
     state_path = tmp_path / "state.json"

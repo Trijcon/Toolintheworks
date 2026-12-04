@@ -4,14 +4,20 @@ Usage:
     python -m fleet status [DB_PATH]     show job counts for a fleet database
     python -m fleet enqueue KIND [DB_PATH] --payload '{"json": ...}'
                                          add one job (for wiring tests)
+    python -m fleet worker --backend redis://vps:6379/0 --handlers roblox.jobs:HANDLERS
+                                         run a distributed worker (long-running)
+    python -m fleet worker --db fleet.db --handlers roblox.jobs:HANDLERS
+                                         local worker against SQLite
 """
 
 import argparse
+import asyncio
 import json
 import sys
 
 from .jobs import JobSpec
 from .store import JobStore
+from .worker_runner import run_worker_forever
 
 
 def _status(store: JobStore) -> int:
@@ -41,6 +47,40 @@ def _enqueue(store: JobStore, kind: str, payload: str, max_attempts: int, timeou
     return 0
 
 
+def _worker(args) -> int:
+    handlers_spec = args.handlers
+    if args.backend:
+        from .redis_store import RedisJobStore
+
+        try:
+            store = RedisJobStore.from_url(args.backend)
+        except Exception as exc:
+            print(f"Could not connect to Redis: {exc}", file=sys.stderr)
+            return 1
+    else:
+        store = JobStore(args.db)
+    try:
+        asyncio.run(
+            run_worker_forever(
+                store,
+                handlers_spec,
+                concurrency=args.concurrency,
+                lease_s=args.lease,
+                heartbeat_interval_s=args.heartbeat,
+                reap_interval_s=args.reap,
+            )
+        )
+    except KeyboardInterrupt:
+        print("\nWorker stopped. Jobs you were running will be requeued "
+              "automatically when their leases expire.")
+    except ModuleNotFoundError as exc:
+        print(f"Could not load handlers ({handlers_spec}): {exc}", file=sys.stderr)
+        return 1
+    finally:
+        store.close()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="fleet", description="Fleet job tools.")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -55,7 +95,29 @@ def main(argv: list[str] | None = None) -> int:
     enqueue_parser.add_argument("--max-attempts", type=int, default=3)
     enqueue_parser.add_argument("--timeout-s", type=float, default=60.0)
 
+    worker_parser = subparsers.add_parser(
+        "worker", help="Run a worker process against a shared job store."
+    )
+    worker_parser.add_argument(
+        "--backend", default=None, help="Redis URL for distributed fleets (e.g. redis://vps:6379/0)."
+    )
+    worker_parser.add_argument(
+        "--db", default="fleet.db", help="SQLite path when --backend is omitted."
+    )
+    worker_parser.add_argument(
+        "--handlers", default="roblox.jobs:HANDLERS",
+        help="module:TOOLS or module:HANDLERS spec resolving to a ToolRegistry/dict.",
+    )
+    worker_parser.add_argument("--concurrency", type=int, default=4)
+    worker_parser.add_argument("--lease", type=float, default=60.0)
+    worker_parser.add_argument("--heartbeat", type=float, default=20.0)
+    worker_parser.add_argument("--reap", type=float, default=30.0)
+
     args = parser.parse_args(argv)
+
+    if args.command == "worker":
+        return _worker(args)
+
     try:
         store = JobStore(args.db)
     except Exception as exc:
