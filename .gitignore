@@ -31,3 +31,21 @@ Thumbs.db
 # Playwright artifacts
 test-results/
 playwright-report/
+
+# Experiment artifacts
+captured_*.tmp
+captured_*.json
+captured_*.log
+osinput_steps/
+osinput_*.png
+osinput_*.log
+hold_*.png
+patchright_*.png
+signup_dump.tmp
+signup_fail.tmp
+capture_v*.log
+human_walk.log
+patchright_walk.log
+osinput_walk.log
+osinput_v2.log
+
