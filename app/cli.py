@@ -38,10 +38,11 @@ def _os_input_ready(tag: str) -> bool:
     from .driver import check_os_input
 
     try:
-        check_os_input()
+        width, height = check_os_input()
     except RuntimeError as exc:
         print(f"[{tag}] preflight failed: {exc}", file=sys.stderr)
         return False
+    print(f"[{tag}] OS input ready: display {width}x{height}, clipboard ok")
     return True
 
 
@@ -320,11 +321,12 @@ def cmd_workflow_run(args) -> int:
                 if not dry_run:
                     await _confirm_session(session, "workflow")
             else:
-                # say which step stopped the run and why, right here
+                # say which step stopped the run and why, right here (first
+                # line only - the engine already logged the full text)
                 run = await runs.get_run(run_id)
                 for name, step in run["steps"].items():
                     if step["status"] in ("failed", "blocked") and step.get("error"):
-                        print(f"[workflow] step {name}: {step['error']}")
+                        print(f"[workflow] step {name}: {step['error'].splitlines()[0]}")
                 await _save_debug_shot(driver.page, f"workflow_{status}")
         conn.close()
         return 0 if status == "completed" else (2 if status == "blocked" else 1)

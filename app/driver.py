@@ -9,7 +9,56 @@ reaction (wait_outcome) instead of assuming the click succeeded.
 
 import asyncio
 import random
+import re
 import time
+
+_MONTHS = ("january", "february", "march", "april", "may", "june", "july",
+           "august", "september", "october", "november", "december")
+_MONTH_PREFIXES = tuple(name[:3] for name in _MONTHS)
+
+# read by page.locator(sel).evaluate(): what a <select> offers
+_OPTIONS_JS = """el => Array.from(el.options).map((o, index) => ({
+    index, label: (o.label || o.textContent || '').trim(),
+    value: o.value, disabled: o.disabled}))"""
+
+
+def _month_number(month: str) -> int:
+    """1..12 for "January", "Jan", "jan", ..."""
+    key = month.strip().lower()[:3]
+    if key not in _MONTH_PREFIXES:
+        raise ValueError(f"unknown month {month!r}")
+    return _MONTH_PREFIXES.index(key) + 1
+
+
+def _month_matches(label: str, value: str, month_no: int) -> bool:
+    """January matches "January", "Jan", "JAN", "Sept", "1" and "01"."""
+    name = _MONTHS[month_no - 1]
+    for text in (label.strip().lower(), value.strip().lower()):
+        if 3 <= len(text) <= len(name) and name.startswith(text):
+            return True
+        if text.isdigit() and int(text) == month_no:
+            return True
+    return False
+
+
+def _number_matches(label: str, value: str, number: str) -> bool:
+    """15 matches "15", "15th", " 15 " and a zero-padded "015"."""
+    for text in (label, value):
+        found = re.match(r"\s*(\d+)", text)
+        if found and int(found.group(1)) == int(number):
+            return True
+    return False
+
+
+def _position_index(count: int, entries: int, position: int) -> int | None:
+    """Index of the ``position``-th entry (1-based) in a dropdown of
+    ``count`` options, with or without a leading placeholder. None when
+    the dropdown does not have the expected shape."""
+    if count == entries + 1:
+        return position
+    if count == entries:
+        return position - 1
+    return None
 
 
 def _pa():
@@ -26,16 +75,16 @@ def _pc():
     return pyperclip
 
 
-def check_os_input() -> None:
+def check_os_input() -> tuple[int, int]:
     """Fail fast before a paid solve: OS input + clipboard must work here.
 
     The form is typed through the OS (pyautogui) and pasted through the
     clipboard (pyperclip), so a missing display or clipboard tool would
-    otherwise only surface AFTER the captcha solve was paid for. Raises
-    RuntimeError naming the cause.
+    otherwise only surface AFTER the captcha solve was paid for. Returns
+    the display size; raises RuntimeError naming the cause.
     """
     try:
-        _pa().size()
+        size = _pa().size()
     except Exception as exc:
         raise RuntimeError(
             f"pyautogui cannot control a display here ({type(exc).__name__}: {exc}); "
@@ -47,7 +96,7 @@ def check_os_input() -> None:
             _pc().copy(marker)
             time.sleep(0.3)
             if _pc().paste() == marker:
-                return
+                return size
         except Exception as exc:
             raise RuntimeError(
                 f"clipboard does not work on this display ({type(exc).__name__}: {exc}); "
@@ -151,9 +200,54 @@ class OSFormDriver:
 
     async def set_birthday(self, year: str = "1995", month: str = "January",
                            day: str = "15") -> None:
-        await self.page.select_option("select >> nth=0", label=month)
-        await self.page.select_option("select >> nth=1", label=day)
-        await self.page.select_option("select >> nth=2", label=year)
+        """Pick month, day and year in the birthday dropdowns.
+
+        Roblox words these options differently per signup variant and
+        locale ("January" vs "Jan" vs "1"), so each dropdown is read first
+        and matched by meaning rather than by a hard-coded label.
+        """
+        month_no = _month_number(month)
+        picks = (
+            ("select >> nth=0", "month",
+             lambda label, value: _month_matches(label, value, month_no),
+             12, month_no),
+            ("select >> nth=1", "day",
+             lambda label, value: _number_matches(label, value, day),
+             31, int(day)),
+            ("select >> nth=2", "year",
+             lambda label, value: _number_matches(label, value, year),
+             None, None),
+        )
+        chosen = [await self._pick_option(selector, what, matches, entries, position)
+                  for selector, what, matches, entries, position in picks]
+        print(f"[driver] birthday set: {' '.join(chosen)}")
+
+    async def _pick_option(self, selector: str, what: str, matches,
+                           entries: int | None, position: int | None) -> str:
+        """Select the first option ``matches(label, value)`` accepts and
+        return its label.
+
+        When nothing matches and the dropdown has exactly ``entries``
+        real entries, the ``position``-th one is taken instead: that is
+        how a page in another language is still handled. Otherwise the
+        error lists what the dropdown does offer.
+        """
+        options = await self.page.locator(selector).evaluate(_OPTIONS_JS)
+        index = next((o["index"] for o in options
+                      if not o["disabled"] and matches(o["label"], o["value"])), None)
+        if index is None and entries is not None:
+            index = _position_index(len(options), entries, position)
+        if index is None:
+            offered = ", ".join(o["label"] or f"(index {o['index']})" for o in options)
+            raise RuntimeError(
+                f"{what} dropdown has no option for the requested date; "
+                f"it offers: {offered or 'nothing'}")
+        option = options[index]
+        if option["value"]:
+            await self.page.select_option(selector, value=option["value"])
+        else:
+            await self.page.select_option(selector, index=option["index"])
+        return option["label"]
 
     async def fill_username(self, username: str) -> bool:
         return await self._os_paste("#signup-username", username)

@@ -25,6 +25,7 @@ class FakeCliDriver:
 
     def __init__(self, outcome="submitted"):
         self.outcome = outcome
+        self.errors = ["Username is already in use"]
         self.hold_clears = False             # does a human complete the hold?
         self.open_count = 0
         self.submit_count = 0
@@ -57,8 +58,8 @@ class FakeCliDriver:
 
     async def wait_outcome(self, timeout_s=45.0):
         url = self.SIGNUP_URL if self.outcome != "submitted" else "https://www.roblox.com/"
-        return {"outcome": self.outcome, "url": url,
-                "errors": ["Username is already in use"] if self.outcome == "error" else []}
+        errors = self.errors if self.outcome == "error" else []
+        return {"outcome": self.outcome, "url": url, "errors": list(errors)}
 
     async def challenge_present(self):
         return self.outcome == "challenge"
@@ -141,7 +142,7 @@ def world(tmp_path, monkeypatch):
         w.confirmed += 1
         return w.signed_in_as
 
-    monkeypatch.setattr("app.driver.check_os_input", lambda: None)
+    monkeypatch.setattr("app.driver.check_os_input", lambda: (1280, 1024))
     monkeypatch.setattr("app.driver.OSFormDriver", lambda page: w.driver)
     monkeypatch.setattr("app.px.solve_signup_clearance", solve)
     monkeypatch.setattr("roblox.username.find_available", find_available)
@@ -223,6 +224,20 @@ def test_inline_error_fails_with_exit_code_1(world, capsys):
     conn.close()
     out = capsys.readouterr().out
     assert "already in use" in out
+
+
+def test_step_summary_is_one_line_and_says_what_the_display_is(world, capsys):
+    """Playwright errors carry a long call log: the engine logs all of it,
+    the summary repeats only the first line."""
+    world.driver.outcome = "error"
+    world.driver.errors = ["Username is already in use\nCall log:\n  - waiting for locator"]
+    assert run_cli(world, "run", "signup") == 1
+
+    out = capsys.readouterr().out
+    assert "[workflow] OS input ready: display 1280x1024, clipboard ok" in out
+    assert ("[workflow] step human_verification: Username is already in use\n"
+            in out)
+    assert "Call log" not in out
 
 
 def test_unconfirmed_session_is_reported_not_assumed(world, capsys):

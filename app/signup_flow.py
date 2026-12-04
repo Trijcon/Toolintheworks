@@ -22,6 +22,16 @@ def _driver(ctx):
     return ctx["driver"]
 
 
+def _brief(exc: Exception) -> str:
+    """First line of an error: Playwright's messages carry a long call log."""
+    return _brief_line(str(exc))
+
+
+def _brief_line(text: str) -> str:
+    lines = text.splitlines()
+    return lines[0] if lines else ""
+
+
 # -- step actions -----------------------------------------------------------
 
 
@@ -41,7 +51,7 @@ async def step_birthday(ctx) -> StepResult:
         await driver.set_birthday(*birthday)
         return StepResult.ok()
     except Exception as exc:
-        return StepResult.permanent(f"birthday selection failed: {exc}")
+        return StepResult.permanent(f"birthday selection failed: {_brief(exc)}")
 
 
 async def step_username(ctx) -> StepResult:
@@ -82,8 +92,9 @@ async def step_human_verification(ctx) -> StepResult:
     driver = _driver(ctx)
     outcome = ctx["outcome"] = await driver.wait_outcome(ctx.get("outcome_timeout_s", 45.0))
     kind = outcome["outcome"]
+    reasons = [_brief_line(error) for error in outcome["errors"]]
     print(f"[signup] after Sign Up: {kind} (url={outcome['url']})"
-          + (f" errors={outcome['errors']}" if outcome["errors"] else ""))
+          + (f" errors={reasons}" if reasons else ""))
     if kind == "challenge":
         return StepResult.blocked(
             "press-and-hold requires human verification in the open browser window"
