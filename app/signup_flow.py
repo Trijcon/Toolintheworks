@@ -1,0 +1,130 @@
+"""Declarative signup workflow: the first WorkflowDefinition.
+
+Steps are pure functions of ``ctx`` (driver, stores, credentials). The
+press-and-hold is treated as a BLOCKED state - parked by the engine and
+resumed when cleared - NOT a human-in-the-loop architectural dependency.
+Everything else runs autonomously with bounded transient retries.
+"""
+
+import secrets
+
+from fleet.engine import StepResult, StepSpec, WorkflowSpec
+
+SIGNUP_URL = "https://www.roblox.com/createaccount"
+
+
+def generate_password() -> str:
+    raw = secrets.token_urlsafe(12)
+    return raw[:12] + "A7"
+
+
+def _driver(ctx):
+    return ctx["driver"]
+
+
+# -- step actions -----------------------------------------------------------
+
+
+async def step_open_form(ctx) -> StepResult:
+    driver = _driver(ctx)
+    try:
+        await driver.open_signup()
+        return StepResult.ok()
+    except RuntimeError as exc:
+        return StepResult.transient(f"signup page did not load: {exc}")
+
+
+async def step_birthday(ctx) -> StepResult:
+    driver = _driver(ctx)
+    birthday = ctx.get("birthday", ("January", "15", "1995"))
+    try:
+        await driver.set_birthday(*birthday)
+        return StepResult.ok()
+    except Exception as exc:
+        return StepResult.permanent(f"birthday selection failed: {exc}")
+
+
+async def step_username(ctx) -> StepResult:
+    driver = _driver(ctx)
+    if not await driver.fill_username(ctx["username"]):
+        return StepResult.transient("username paste did not land")
+    return StepResult.ok()
+
+
+async def step_password(ctx) -> StepResult:
+    driver = _driver(ctx)
+    if await driver.fill_password(ctx["password"]):
+        return StepResult.ok()
+    return StepResult.transient("password paste did not land")
+
+
+async def step_gender(ctx) -> StepResult:
+    await _driver(ctx).pick_gender()
+    return StepResult.ok()
+
+
+async def step_submit(ctx) -> StepResult:
+    driver = _driver(ctx)
+    if not await driver.submit():
+        return StepResult.transient("Sign Up button never enabled")
+    return StepResult.ok()
+
+
+async def step_human_verification(ctx) -> StepResult:
+    """External human verification (HUMAN/PerimeterX press-and-hold).
+
+    BLOCKED while the challenge is on screen; resuming re-evaluates it.
+    If the challenge is gone, the step succeeds and the flow continues.
+    """
+    driver = _driver(ctx)
+    if await driver.challenge_present():
+        return StepResult.blocked(
+            "press-and-hold requires human verification in the open browser window"
+        )
+    return StepResult.ok()
+
+
+async def step_validate(ctx) -> StepResult:
+    driver = _driver(ctx)
+    errors = await driver.form_errors()
+    if errors:
+        return StepResult.permanent("; ".join(errors))
+    return StepResult.ok()
+
+
+async def step_record_account(ctx) -> StepResult:
+    """Persist the account record once the form is accepted."""
+    stores = ctx["stores"]
+    stores["accounts"].create(
+        ctx["username"], ctx["password"], status="created"
+    )
+    stores["registrations"].set_state(ctx["reg_id"], "completed")
+    return StepResult.ok()
+
+
+# -- definition --------------------------------------------------------------
+
+
+def build_signup_workflow(max_attempts: int = 3) -> WorkflowSpec:
+    """The signup workflow definition (fully autonomous except the PX gate).
+
+    The human_verification step is the ONLY step that can park the
+    workflow in BLOCKED - and only because the external service (HUMAN/
+    PerimeterX) requires it. If a solver integration becomes available,
+    its action replaces this step's action without touching the engine.
+    """
+    return WorkflowSpec(
+        name="signup",
+        steps=[
+            StepSpec(name="open_form", action=step_open_form, max_attempts=max_attempts),
+            StepSpec(name="birthday", action=step_birthday, max_attempts=2),
+            StepSpec(name="username", action=step_username, max_attempts=max_attempts),
+            StepSpec(name="password", action=step_password, max_attempts=max_attempts),
+            StepSpec(name="gender", action=step_gender, max_attempts=2),
+            StepSpec(name="submit", action=step_submit, max_attempts=max_attempts),
+            StepSpec(name="human_verification", action=step_human_verification,
+                     max_attempts=max_attempts),
+            StepSpec(name="validate", action=step_validate, max_attempts=2),
+            StepSpec(name="record_account", action=step_record_account, max_attempts=1),
+        ],
+    )

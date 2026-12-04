@@ -1,11 +1,14 @@
-"""Application CLI: accounts, registrations, settings, signup.
+"""Application CLI: accounts, registrations, settings, workflow engine.
 
 Usage:
     python -m app accounts list
     python -m app accounts export --format json --out accounts.json
     python -m app registrations show [ID]
     python -m app config show / set KEY VALUE
-    python -m app signup --dry-run     # fills the form, skips submit
+    python -m app signup --dry-run                    # interactive signup
+    python -m app workflow run signup                 # engine-driven workflow
+    python -m app workflow resume <RUN_ID>            # resume blocked/failed
+    python -m app workflow status [RUN_ID]
 """
 
 import argparse
@@ -16,7 +19,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from .database import connect
+from .runs import WorkflowRunStore
 from .stores import AccountStore, RegistrationStore, SettingsStore
+from .signup_flow import build_signup_workflow
 
 
 def _stores(args):
@@ -39,9 +44,9 @@ def cmd_accounts_list(args) -> int:
 def cmd_accounts_export(args) -> int:
     conn, accounts, _, _ = _stores(args)
     if args.format == "json":
-        out = accounts.export_json()
+        out = accounts.export_json(include_secrets=args.include_secrets)
     else:
-        out = accounts.export_csv()
+        out = accounts.export_csv(include_secrets=args.include_secrets)
     if args.out:
         Path(args.out).write_text(out, encoding="utf-8")
         print(f"exported {len(accounts.list())} account(s) to {args.out}")
@@ -89,51 +94,132 @@ def cmd_config_set(args) -> int:
     return 0
 
 
-def cmd_signup(args) -> int:
+async def _signup(args):
     from .driver import OSFormDriver
-    from .stores import RegistrationStore as RS
-    from .stores import AccountStore as AS
-    from .workflow import RegistrationWorkflow
+    from .workflow import RegistrationWorkflow, generate_password
     from roblox.username import UsernameValidator, find_available
     from browser.manager import BrowserManager
 
+    conn = connect(args.db)
+    registrations = RegistrationStore(conn)
+    accounts = AccountStore(conn)
+
+    if args.resume:
+        # RESUME: reuse the record's username/password; the workflow
+        # skips steps that already happened (state-driven).
+        record = registrations.get(int(args.resume))
+        if record is None:
+            print(f"registration {args.resume} not found")
+            conn.close()
+            return 1
+        reg_id = record["id"]
+        username = record["username"]
+        print(f"resuming registration #{reg_id} ({record['state']}): {username}")
+    else:
+        check = await find_available(UsernameValidator(), max_attempts=15)
+        username = check.username
+        reg_id = registrations.create(username)
+        print(f"registration #{reg_id}: username {username}")
+
+    async with BrowserManager(headless=False, timeout_ms=30000) as manager:
+        session = await manager.new_session()
+        driver = OSFormDriver(session.pages[0] if session.pages
+                              else await session.new_page())
+        workflow = RegistrationWorkflow(
+            registrations, accounts, driver,
+            hold_timeout_s=args.hold_timeout,
+            email_wait_s=args.email_wait,
+        )
+        state = await workflow.run(reg_id, dry_run=args.dry_run)
+        print(f"final state: {state}")
+    conn.close()
+    return 0
+
+
+def cmd_signup(args) -> int:
+    return asyncio.run(_signup(args))
+
+
+def cmd_workflow_run(args) -> int:
+    from .driver import OSFormDriver
+    from .workflow import RegistrationWorkflow, generate_password
+    from roblox.username import UsernameValidator, find_available
+    from browser.manager import BrowserManager
+    from fleet.engine import WorkflowEngine
+
     async def run():
         conn = connect(args.db)
-        registrations = RS(conn)
-        accounts = AS(conn)
+        runs = WorkflowRunStore(conn)
+        registrations = RegistrationStore(conn)
+        accounts = AccountStore(conn)
 
         if args.resume:
-            # RESUME: reuse the record's username/password; the workflow
-            # skips steps that already happened (state-driven).
-            record = registrations.get(int(args.resume))
-            if record is None:
-                print(f"registration {args.resume} not found")
+            run_record = runs.get_run(args.resume)
+            if run_record is None:
+                print(f"workflow run {args.resume} not found")
                 conn.close()
                 return 1
-            reg_id = record["id"]
-            print(f"resuming registration #{reg_id} ({record['state']}): "
-                  f"{record['username']}")
+            reg_id = run_record.get("ref_id")
+            record = registrations.get(reg_id)
+            username = record["username"]
+            password = record.get("password") or generate_password()
+            print(f"resuming run #{args.resume} (registration #{reg_id}: {username})")
         else:
             check = await find_available(UsernameValidator(), max_attempts=15)
             username = check.username
+            password = generate_password()
             reg_id = registrations.create(username)
-            print(f"registration #{reg_id}: username {username}")
+            run_id = await runs.create_run(args.name, ref_id=reg_id)
+            print(f"workflow run #{run_id}: username {username}")
 
         async with BrowserManager(headless=False, timeout_ms=30000) as manager:
             session = await manager.new_session()
             driver = OSFormDriver(session.pages[0] if session.pages
                                   else await session.new_page())
-            workflow = RegistrationWorkflow(
-                registrations, accounts, driver,
-                hold_timeout_s=args.hold_timeout,
-                email_wait_s=args.email_wait,
-            )
-            state = await workflow.run(reg_id, dry_run=args.dry_run)
-            print(f"final state: {state}")
+            ctx = {
+                "driver": driver,
+                "username": username,
+                "password": password,
+                "stores": {"registrations": registrations, "accounts": accounts},
+                "reg_id": reg_id,
+            }
+            engine = WorkflowEngine(runs)
+            spec = build_signup_workflow()
+            status = await engine.execute(args.resume or run_id, spec, ctx)
+            print(f"workflow status: {status}")
         conn.close()
-        return 0
+        return 0 if status == "completed" else (2 if status == "blocked" else 1)
 
     return asyncio.run(run())
+
+
+def cmd_workflow_resume(args) -> int:
+    args.name = "signup"
+    args.resume = args.id
+    return cmd_workflow_run(args)
+
+
+def cmd_workflow_status(args) -> int:
+    conn = connect(args.db)
+    runs = WorkflowRunStore(conn)
+    if args.id:
+        run = asyncio.run(runs.get_run(int(args.id)))
+        if run is None:
+            print(f"workflow run {args.id} not found")
+            conn.close()
+            return 1
+        print(f"#{run['id']} {run['name']} status={run['status']} "
+              f"step={run['current_step'] or '-'}")
+        if run["blocked_reason"]:
+            print(f"  blocked: {run['blocked_reason']}")
+        for name, st in run["steps"].items():
+            print(f"  {name:<22} {st['status']:<8} attempts={st['attempts']}")
+    else:
+        for run in asyncio.run(runs.list_runs(args.status or None)):
+            print(f"  #{run['id']} {run['name']:<10} {run['status']:<10} "
+                  f"step={run['current_step'] or '-'}")
+    conn.close()
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -146,6 +232,8 @@ def main(argv: list[str] | None = None) -> int:
     accounts_list_p.add_argument("--db", default="app.db")
     export_p = accounts_sub.add_parser("export", help="Export accounts.")
     export_p.add_argument("--format", choices=["json", "csv"], default="json")
+    export_p.add_argument("--include-secrets", action="store_true",
+                          help="Include passwords (default: masked).")
     export_p.add_argument("--out", default=None, help="Write to file instead of stdout.")
     export_p.add_argument("--db", default="app.db")
 
@@ -173,8 +261,25 @@ def main(argv: list[str] | None = None) -> int:
     signup_parser.add_argument("--hold-timeout", type=float, default=300.0)
     signup_parser.add_argument("--resume", type=int, default=None,
                                help="Resume an existing registration ID (reuse its username).")
+    signup_parser.add_argument("--password", default=None,
+                               help="Explicit password (default: generated).")
     signup_parser.add_argument("--email-wait", type=float, default=300.0,
                                help="Seconds to watch the inbox for the verification email.")
+
+    workflow_parser = subparsers.add_parser("workflow", help="Workflow engine commands.")
+    workflow_sub = workflow_parser.add_subparsers(dest="action", required=True)
+    wrun_p = workflow_sub.add_parser("run", help="Start a workflow run.")
+    wrun_p.add_argument("name", help="Workflow name (signup).")
+    wrun_p.add_argument("--db", default="app.db")
+    wrun_p.add_argument("--dry-run", action="store_true")
+    wrun_p.add_argument("--hold-timeout", type=float, default=300.0)
+    wresume_p = workflow_sub.add_parser("resume", help="Resume a blocked/failed run.")
+    wresume_p.add_argument("id", type=int)
+    wresume_p.add_argument("--db", default="app.db")
+    wstatus_p = workflow_sub.add_parser("status", help="Show workflow run(s).")
+    wstatus_p.add_argument("id", nargs="?", default=None)
+    wstatus_p.add_argument("--status", default=None, help="Filter by status.")
+    wstatus_p.add_argument("--db", default="app.db")
 
     args = parser.parse_args(argv)
     dispatch = {
@@ -183,8 +288,14 @@ def main(argv: list[str] | None = None) -> int:
         ("registrations", "show"): cmd_registrations_show,
         ("config", "show"): cmd_config_show,
         ("config", "set"): cmd_config_set,
-        ("signup", None): cmd_signup,
+        ("workflow", "status"): cmd_workflow_status,
     }
+    if args.command == "signup":
+        return cmd_signup(args)
+    if args.command == "workflow" and args.action == "run":
+        return cmd_workflow_run(args)
+    if args.command == "workflow" and args.action == "resume":
+        return cmd_workflow_resume(args)
     handler = dispatch.get((args.command, getattr(args, "action", None)))
     if handler is None:
         parser.print_usage()
