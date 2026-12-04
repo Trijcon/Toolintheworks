@@ -34,9 +34,11 @@ from .jobs import (
 )
 
 # claim-pick: move due delayed jobs to ready, then scan the ready list for
-# the first job this environment may run. Returns the claimed id+blob;
-# non-matching jobs are kept in order at the back of the list. The actual
-# job update happens on the Python side (single owner after the atomic pop).
+# the first job this environment may run. Atomically pops the winner and
+# records it in the inflight zset (score = claim time) BEFORE returning -
+# a worker crash between pick and promote cannot strand the job: the
+# inflight reaper finds and requeues it. The actual job-blob update
+# happens on the Python side (single owner after the atomic pop).
 CLAIM_LUA = """
 local due = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', tonumber(ARGV[1]), 'LIMIT', 0, 1)
 if #due > 0 then
@@ -66,7 +68,10 @@ end
 for _, id in ipairs(skipped) do
     redis.call('RPUSH', KEYS[2], id)
 end
-if claimed_id then return {claimed_id, claimed_blob} end
+if claimed_id then
+    redis.call('ZADD', KEYS[4], tonumber(ARGV[1]), claimed_id)
+    return {claimed_id, claimed_blob}
+end
 return nil
 """
 
@@ -85,6 +90,7 @@ RETRY_LUA = """
 local blob = redis.call('GET', KEYS[1] .. 'job:' .. ARGV[2])
 if not blob then return 0 end
 local job = cjson.decode(blob)
+if ARGV[5] ~= '' and job['worker_id'] ~= ARGV[5] then return -1 end
 job['status'] = 'queued'
 job['last_error'] = ARGV[3]
 job['next_attempt_at'] = tonumber(ARGV[4])
@@ -92,6 +98,7 @@ job['started_at'] = 0
 redis.call('SET', KEYS[1] .. 'job:' .. ARGV[2], cjson.encode(job))
 redis.call('ZADD', KEYS[2], tonumber(ARGV[4]), ARGV[2])
 redis.call('SREM', KEYS[3], ARGV[2])
+redis.call('ZREM', KEYS[4], ARGV[2])
 return 1
 """
 
@@ -100,11 +107,13 @@ FINISH_LUA = """
 local blob = redis.call('GET', KEYS[1] .. 'job:' .. ARGV[2])
 if not blob then return 0 end
 local job = cjson.decode(blob)
+if ARGV[6] ~= '' and job['worker_id'] ~= ARGV[6] then return -1 end
 job['status'] = ARGV[3]
 job['finished_at'] = tonumber(ARGV[4])
 if ARGV[3] == 'done' then job['result'] = ARGV[5] else job['last_error'] = ARGV[5] end
 redis.call('SET', KEYS[1] .. 'job:' .. ARGV[2], cjson.encode(job))
 redis.call('SREM', KEYS[2], ARGV[2])
+redis.call('ZREM', KEYS[3], ARGV[2])
 return 1
 """
 
@@ -137,8 +146,12 @@ for _, id in ipairs(ids) do
             job['started_at'] = 0
             redis.call('SET', ARGV[1] .. 'job:' .. id, cjson.encode(job))
             redis.call('SREM', KEYS[1], id)
+            redis.call('ZREM', KEYS[3], id)
             redis.call('RPUSH', KEYS[2], id)
             reaped = reaped + 1
+        else
+            redis.call('SREM', KEYS[1], id)
+            redis.call('ZREM', KEYS[3], id)
         end
     end
 end
@@ -171,7 +184,7 @@ class RedisJobStore:
     def __init__(self, client, prefix: str = "fleet:"):
         self._r = client
         self.prefix = prefix
-        self._claim = self._r.register_script(CLAIM_LUA)
+        self._claim_pick = self._r.register_script(CLAIM_LUA)
         self._enqueue = self._r.register_script(ENQUEUE_LUA)
         self._retry = self._r.register_script(RETRY_LUA)
         self._finish = self._r.register_script(FINISH_LUA)
@@ -205,6 +218,9 @@ class RedisJobStore:
 
     def _k_running(self) -> str:
         return f"{self.prefix}running"
+
+    def _k_inflight(self) -> str:
+        return f"{self.prefix}inflight"
 
     def _k_job_prefix(self) -> str:
         return self.prefix
@@ -241,17 +257,19 @@ class RedisJobStore:
     ) -> Job | None:
         """Atomically pop the oldest runnable job for this environment.
 
-        The Lua scan is the only atomic part (FIFO pop + reorder of
-        skipped jobs). The job update happens in Python afterwards - it is
-        safe because the popped job belongs to this caller alone.
+        The Lua pick is atomic (FIFO pop + reorder of skipped jobs +
+        inflight recording). The job-blob update happens in Python
+        afterwards - it is safe because the popped job belongs to this
+        caller alone; the inflight entry covers a crash before the update.
         """
-        result = self._claim(
-            keys=[self._k_delayed(), self._k_ready(), self._k_running()],
+        result = self._claim_pick(
+            keys=[self._k_delayed(), self._k_ready(), self._k_running(),
+                  self._k_inflight()],
             args=[int(now()), 200, self.prefix, env],
         )
         if not result:
             return None
-        job_id, blob = result[0], result[1]
+        job_id, blob = str(result[0]), result[1]
         record = json.loads(blob)
         record.update(
             status=STATUS_RUNNING,
@@ -261,7 +279,8 @@ class RedisJobStore:
             lease_expires_at=now() + lease_s,
         )
         self._r.set(self._k_job(job_id), json.dumps(record))
-        self._r.sadd(self._k_running(), str(job_id))
+        self._r.sadd(self._k_running(), job_id)
+        self._r.zrem(self._k_inflight(), job_id)
         return Job(
             id=record["id"],
             kind=record["kind"],
@@ -278,38 +297,61 @@ class RedisJobStore:
         )
 
     def reap_expired(self) -> int:
-        return int(
-            self._reap(keys=[self._k_running(), self._k_ready()], args=[self.prefix, int(now())])
+        """Requeue running jobs whose lease expired, and recover inflight
+        claims stranded by workers that died between pick and promote."""
+        reaped = int(
+            self._reap(keys=[self._k_running(), self._k_ready(), self._k_inflight()],
+                       args=[self.prefix, int(now())])
         )
+        # inflight entries older than the promote grace window belong to
+        # dead workers (a live worker promotes within milliseconds)
+        grace_cutoff = int(now()) - 10
+        stranded = self._r.zrangebyscore(self._k_inflight(), "-inf", grace_cutoff)
+        for job_id in stranded:
+            record = self._get_record(job_id)
+            if record and record.get("status") == STATUS_QUEUED:
+                self._r.rpush(self._k_ready(), job_id)
+            self._r.zrem(self._k_inflight(), job_id)
+            reaped += 1
+        return reaped
 
     def requeue_running(self) -> int:
         return int(
             self._requeue(keys=[self._k_running(), self._k_ready()], args=[self.prefix])
         )
 
-    def mark_done(self, job_id: int, result) -> None:
-        self._finish(
-            keys=[self._k_job_prefix(), self._k_running()],
-            args=[self.prefix, str(job_id), STATUS_DONE, int(now()), json.dumps(result)],
+    def mark_done(self, job_id: int, result, worker_id: str | None = None) -> bool:
+        applied = self._finish(
+            keys=[self._k_job_prefix(), self._k_running(), self._k_inflight()],
+            args=[self.prefix, str(job_id), STATUS_DONE, int(now()), json.dumps(result),
+                  worker_id or ""],
         )
+        return bool(applied) and int(applied) != -1
 
-    def mark_retry(self, job_id: int, error: str, delay_s: float) -> None:
-        self._retry(
-            keys=[self._k_job_prefix(), self._k_delayed(), self._k_running()],
-            args=[self.prefix, str(job_id), error, int(now() + max(delay_s, 0.0))],
+    def mark_retry(self, job_id: int, error: str, delay_s: float, worker_id: str | None = None) -> bool:
+        applied = self._retry(
+            keys=[self._k_job_prefix(), self._k_delayed(), self._k_running(),
+                  self._k_inflight()],
+            args=[self.prefix, str(job_id), error, int(now() + max(delay_s, 0.0)),
+                  worker_id or ""],
         )
+        return bool(applied) and int(applied) != -1
 
-    def mark_exhausted(self, job_id: int, error: str) -> None:
-        self._finish(
-            keys=[self._k_job_prefix(), self._k_running()],
-            args=[self.prefix, str(job_id), STATUS_EXHAUSTED, int(now()), error],
+    def mark_exhausted(self, job_id: int, error: str, worker_id: str | None = None) -> bool:
+        applied = self._finish(
+            keys=[self._k_job_prefix(), self._k_running(), self._k_inflight()],
+            args=[self.prefix, str(job_id), STATUS_EXHAUSTED, int(now()), error,
+                  worker_id or ""],
         )
+        return bool(applied) and int(applied) != -1
 
-    def mark_failed(self, job_id: int, error: str) -> None:
-        self._finish(
-            keys=[self._k_job_prefix(), self._k_running()],
-            args=[self.prefix, str(job_id), STATUS_FAILED, int(now()), error],
+    def mark_failed(self, job_id: int, error: str, worker_id: str | None = None) -> bool:
+        applied = self._finish(
+            keys=[self._k_job_prefix(), self._k_running(), self._k_inflight()],
+            args=[self.prefix, str(job_id), STATUS_FAILED, int(now()), error,
+                  worker_id or ""],
         )
+        return bool(applied) and int(applied) != -1
 
     # -- reading ----------------------------------------------------------
 

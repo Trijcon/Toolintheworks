@@ -11,6 +11,7 @@ replaces this file for multi-process/multi-machine deployments.
 
 import json
 import sqlite3
+import threading
 
 from .exceptions import StoreError
 from .jobs import (
@@ -48,12 +49,23 @@ CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs (status);
 """
 
 
+
+def _locked(fn):
+    """Serialize store access across threads (check_same_thread=False)."""
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return fn(self, *args, **kwargs)
+    return wrapper
+
+
 class JobStore:
     """SQLite ledger for the fleet's jobs."""
 
     def __init__(self, path: str = "fleet.db"):
         try:
-            self._conn = sqlite3.connect(path)
+            # store calls may run on to_thread workers; serialize with a lock
+            self._lock = threading.Lock()
+            self._conn = sqlite3.connect(path, check_same_thread=False)
             self._conn.row_factory = sqlite3.Row
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.executescript(_SCHEMA)
@@ -76,6 +88,7 @@ class JobStore:
 
     # -- writing ---------------------------------------------------------
 
+    @_locked
     def enqueue(self, spec: JobSpec) -> int:
         """Insert a queued job; return its id."""
         cur = self._conn.execute(
@@ -87,6 +100,7 @@ class JobStore:
         self._conn.commit()
         return cur.lastrowid
 
+    @_locked
     def claim_next(
         self, worker_id: str | None = None, lease_s: float = 60.0, env: str = ""
     ) -> Job | None:
@@ -123,6 +137,7 @@ class JobStore:
             timeout_s=row["timeout_s"],
         )
 
+    @_locked
     def renew_lease(self, job_id: int, worker_id: str, lease_s: float) -> bool:
         """Extend the lease on a running job; False when lost or not ours."""
         cur = self._conn.execute(
@@ -133,6 +148,7 @@ class JobStore:
         self._conn.commit()
         return cur.rowcount > 0
 
+    @_locked
     def reap_expired(self) -> int:
         """Requeue running jobs whose lease expired (dead workers)."""
         cur = self._conn.execute(
@@ -143,38 +159,80 @@ class JobStore:
         self._conn.commit()
         return cur.rowcount
 
-    def mark_done(self, job_id: int, result) -> None:
-        self._conn.execute(
-            "UPDATE jobs SET status = ?, result = ?, finished_at = ? WHERE id = ?",
-            (STATUS_DONE, json.dumps(result), now(), job_id),
-        )
+    @_locked
+    def mark_done(self, job_id: int, result, worker_id: str | None = None) -> bool:
+        """Mark done. When ``worker_id`` is given, only applies if that
+        worker still owns the running job (lease fencing)."""
+        if worker_id:
+            cur = self._conn.execute(
+                "UPDATE jobs SET status = ?, result = ?, finished_at = ? "
+                "WHERE id = ? AND worker_id = ? AND status = ?",
+                (STATUS_DONE, json.dumps(result), now(), job_id, worker_id, STATUS_RUNNING),
+            )
+        else:
+            cur = self._conn.execute(
+                "UPDATE jobs SET status = ?, result = ?, finished_at = ? WHERE id = ?",
+                (STATUS_DONE, json.dumps(result), now(), job_id),
+            )
         self._conn.commit()
+        return cur.rowcount > 0
 
-    def mark_retry(self, job_id: int, error: str, delay_s: float) -> None:
-        """Return a failed attempt to the queue after ``delay_s`` seconds."""
+    @_locked
+    def mark_retry(self, job_id: int, error: str, delay_s: float, worker_id: str | None = None) -> bool:
+        """Return a failed attempt to the queue after ``delay_s`` seconds.
+        When ``worker_id`` is given, only applies if that worker still owns
+        the running job (lease fencing) - a stale worker cannot requeue a
+        job another worker has reclaimed."""
         next_at = now() + max(delay_s, 0.0)
-        self._conn.execute(
-            "UPDATE jobs SET status = ?, last_error = ?, next_attempt_at = ?, started_at = NULL "
-            "WHERE id = ?",
-            (STATUS_QUEUED, error, next_at, job_id),
-        )
+        if worker_id:
+            cur = self._conn.execute(
+                "UPDATE jobs SET status = ?, last_error = ?, next_attempt_at = ?, started_at = NULL "
+                "WHERE id = ? AND worker_id = ? AND status = ?",
+                (STATUS_QUEUED, error, next_at, job_id, worker_id, STATUS_RUNNING),
+            )
+        else:
+            cur = self._conn.execute(
+                "UPDATE jobs SET status = ?, last_error = ?, next_attempt_at = ?, started_at = NULL "
+                "WHERE id = ?",
+                (STATUS_QUEUED, error, next_at, job_id),
+            )
         self._conn.commit()
+        return cur.rowcount > 0
 
-    def mark_exhausted(self, job_id: int, error: str) -> None:
-        self._conn.execute(
-            "UPDATE jobs SET status = ?, last_error = ?, finished_at = ? WHERE id = ?",
-            (STATUS_EXHAUSTED, error, now(), job_id),
-        )
+    @_locked
+    def mark_exhausted(self, job_id: int, error: str, worker_id: str | None = None) -> bool:
+        if worker_id:
+            cur = self._conn.execute(
+                "UPDATE jobs SET status = ?, last_error = ?, finished_at = ? "
+                "WHERE id = ? AND worker_id = ? AND status = ?",
+                (STATUS_EXHAUSTED, error, now(), job_id, worker_id, STATUS_RUNNING),
+            )
+        else:
+            cur = self._conn.execute(
+                "UPDATE jobs SET status = ?, last_error = ?, finished_at = ? WHERE id = ?",
+                (STATUS_EXHAUSTED, error, now(), job_id),
+            )
         self._conn.commit()
+        return cur.rowcount > 0
 
-    def mark_failed(self, job_id: int, error: str) -> None:
+    @_locked
+    def mark_failed(self, job_id: int, error: str, worker_id: str | None = None) -> bool:
         """Permanent failure (unknown kind, unusable payload): no retries."""
-        self._conn.execute(
-            "UPDATE jobs SET status = ?, last_error = ?, finished_at = ? WHERE id = ?",
-            (STATUS_FAILED, error, now(), job_id),
-        )
+        if worker_id:
+            cur = self._conn.execute(
+                "UPDATE jobs SET status = ?, last_error = ?, finished_at = ? "
+                "WHERE id = ? AND worker_id = ? AND status = ?",
+                (STATUS_FAILED, error, now(), job_id, worker_id, STATUS_RUNNING),
+            )
+        else:
+            cur = self._conn.execute(
+                "UPDATE jobs SET status = ?, last_error = ?, finished_at = ? WHERE id = ?",
+                (STATUS_FAILED, error, now(), job_id),
+            )
         self._conn.commit()
+        return cur.rowcount > 0
 
+    @_locked
     def requeue_running(self) -> int:
         """Put every running job back in the queue (used on graceful stop)."""
         cur = self._conn.execute(
@@ -186,10 +244,12 @@ class JobStore:
 
     # -- reading ---------------------------------------------------------
 
+    @_locked
     def get_job(self, job_id: int) -> dict | None:
         row = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
         return dict(row) if row else None
 
+    @_locked
     def counts(self) -> dict[str, int]:
         rows = self._conn.execute(
             "SELECT status, COUNT(*) AS n FROM jobs GROUP BY status"
@@ -198,6 +258,7 @@ class JobStore:
         return {status: tally.get(status, 0) for status in
                 (STATUS_QUEUED, STATUS_RUNNING, STATUS_DONE, STATUS_EXHAUSTED, STATUS_FAILED)}
 
+    @_locked
     def unfinished_count(self) -> int:
         cur = self._conn.execute(
             "SELECT COUNT(*) AS n FROM jobs WHERE status IN (?, ?)",

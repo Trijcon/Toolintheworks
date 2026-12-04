@@ -5,16 +5,21 @@ run the handler registered for the job's kind, and record the outcome.
 
 - **Concurrency**: N workers in one asyncio loop; claims are atomic in the
   store, so any number of workers (or machines) can share one store.
+- **Environment routing**: workers carry an ``env`` tag and only claim
+  jobs whose ``runs_on`` is empty or matches.
 - **Crash containment**: handler failures and non-serializable results
   become that job's failure - the pool keeps running.
 - **Retries**: failed attempts re-queue with exponential backoff until
   ``max_attempts``, then the job is exhausted.
 - **Timeouts**: each attempt is bounded by the job's ``timeout_s``.
-- **Leases**: claims carry a lease (owner + expiry); the pool renews it
-  while a job runs, and reaps expired leases so jobs abandoned by dead
-  workers are requeued automatically.
+- **Leases + fencing**: claims carry a lease renewed by heartbeat; if the
+  lease is lost mid-run the attempt is cancelled and nothing is recorded
+  (the new owner runs the job), and completion/retry updates are fenced
+  against stale workers by the store.
 - **Tool registry**: handlers may be declared as Tools with payload
   validation and per-tool concurrency limits.
+- **Off-loop store I/O**: all store calls run in a worker thread, so a
+  slow Redis never blocks the event loop (and the heartbeats with it).
 """
 
 import asyncio
@@ -79,6 +84,10 @@ class WorkerPool:
             self._semaphores[kind] = asyncio.Semaphore(limit)
         return self._semaphores[kind]
 
+    async def _st(self, fn, *args, **kwargs):
+        """Run a store call off the event loop (Redis I/O must not block)."""
+        return await asyncio.to_thread(fn, *args, **kwargs)
+
     async def run_until_idle(self) -> dict[str, int]:
         """Run workers until no unfinished jobs remain; return status counts."""
         self.stop_event.clear()
@@ -101,7 +110,7 @@ class WorkerPool:
 
     async def _run(self) -> dict[str, int]:
         tasks = [
-            asyncio.create_task(self._worker_loop(f"worker-{self.worker_id}-{i + 1}"))
+            asyncio.create_task(self._worker_loop(f"{self.worker_id}-{i + 1}"))
             for i in range(self.concurrency)
         ]
         reaper = asyncio.create_task(self._reaper_loop())
@@ -109,14 +118,14 @@ class WorkerPool:
             await asyncio.gather(*tasks)
         finally:
             reaper.cancel()
-        return self.store.counts()
+        return await self._st(self.store.counts)
 
     async def _reaper_loop(self):
         """Periodically requeue jobs whose lease expired (dead workers)."""
         while True:
             await asyncio.sleep(self.reap_interval_s)
             try:
-                reaped = self.store.reap_expired()
+                reaped = await self._st(self.store.reap_expired)
                 if reaped:
                     logger.warning("Reaper requeued %d job(s) with expired leases.", reaped)
             except Exception as exc:
@@ -128,55 +137,80 @@ class WorkerPool:
             if self.stop_event.is_set():
                 logger.debug("%s stopping.", name)
                 return
-            job = self.store.claim_next(
-                worker_id=self.worker_id, lease_s=self.lease_s, env=self.env
+            job = await self._st(
+                self.store.claim_next,
+                worker_id=self.worker_id,
+                lease_s=self.lease_s,
+                env=self.env,
             )
             if job is None:
-                if not self._forever and self.store.unfinished_count() == 0:
+                if not self._forever and await self._st(self.store.unfinished_count) == 0:
                     logger.debug("%s found no unfinished jobs; exiting.", name)
                     return
                 await asyncio.sleep(self.poll_interval_s)
                 continue
             await self._run_job(job)
 
-    async def _run_job(self, job) -> None:
-        tool = self.registry.get(job.kind) if self.registry else None
+    async def _run_job(self, job):
         handler = self.handlers.get(job.kind)
         if handler is None:
             error = f"no handler registered for kind {job.kind!r}"
             logger.error("Job %d: %s", job.id, error)
-            self.store.mark_failed(job.id, error)
+            await self._st(self.store.mark_failed, job.id, error, self.worker_id)
             return
 
         # payload validation (Tool declarations)
-        if tool is not None:
-            error_text = tool.validate_payload(job.payload_dict)
-            if error_text:
-                self.store.mark_failed(job.id, f"invalid payload: {error_text}")
-                logger.error("Job %d: invalid payload - %s", job.id, error_text)
-                return
+        if self.registry:
+            tool = self.registry.get(job.kind)
+            if tool is not None:
+                error_text = tool.validate_payload(job.payload_dict)
+                if error_text:
+                    await self._st(
+                        self.store.mark_failed,
+                        job.id,
+                        f"invalid payload: {error_text}",
+                        self.worker_id,
+                    )
+                    logger.error("Job %d: invalid payload - %s", job.id, error_text)
+                    return
 
         semaphore = self._semaphore_for(job.kind)
-        renew_task = asyncio.create_task(self._renew_lease_loop(job.id))
+        if semaphore is not None:
+            async with semaphore:
+                await self._execute(job, handler)
+        else:
+            await self._execute(job, handler)
+
+    async def _execute(self, job, handler):
+        attempt = asyncio.create_task(self._attempt(job, handler))
+        lease_lost = asyncio.Event()
+        renew_task = asyncio.create_task(self._renew_loop(job, attempt, lease_lost))
         try:
-            if semaphore is not None:
-                async with semaphore:
-                    await self._attempt(job, handler)
-            else:
-                await self._attempt(job, handler)
+            await attempt
+        except asyncio.CancelledError:
+            await renew_task
+            if lease_lost.is_set():
+                logger.warning(
+                    "Job %d (%s): lease lost mid-run; attempt abandoned - "
+                    "the new owner will run it.",
+                    job.id, job.kind,
+                )
+                return
+            raise
         finally:
             renew_task.cancel()
 
-    async def _renew_lease_loop(self, job_id: int):
-        """Renew this job's lease while it runs (dead-worker protection)."""
-        try:
-            while True:
-                await asyncio.sleep(self.heartbeat_interval_s)
-                renewed = self.store.renew_lease(job_id, self.worker_id, self.lease_s)
-                if not renewed:
-                    logger.warning("Job %d: lease lost (reaped?); continuing attempt.", job_id)
-        except asyncio.CancelledError:
-            raise
+    async def _renew_loop(self, job, attempt: asyncio.Task, lease_lost: asyncio.Event):
+        """Renew the lease while the job runs; on loss, cancel the attempt."""
+        while True:
+            await asyncio.sleep(self.heartbeat_interval_s)
+            renewed = await self._st(
+                self.store.renew_lease, job.id, self.worker_id, self.lease_s
+            )
+            if not renewed:
+                lease_lost.set()
+                attempt.cancel()
+                return
 
     async def _attempt(self, job, handler):
         try:
@@ -184,16 +218,26 @@ class WorkerPool:
                 self._invoke(handler, job.payload_dict), timeout=job.timeout_s
             )
         except asyncio.TimeoutError:
-            self._record_failure(job, f"attempt timed out after {job.timeout_s:.0f}s")
+            await self._record_failure(job, f"attempt timed out after {job.timeout_s:.0f}s")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self._record_failure(job, f"{type(exc).__name__}: {exc}")
+            await self._record_failure(job, f"{type(exc).__name__}: {exc}")
         else:
             try:
-                self.store.mark_done(job.id, result)
+                applied = await self._st(
+                    self.store.mark_done, job.id, result, self.worker_id
+                )
             except (TypeError, ValueError) as exc:
-                self._record_failure(job, f"result not serializable: {exc}")
+                # A result the ledger cannot store counts as a failed
+                # attempt, contained like any other handler failure.
+                await self._record_failure(job, f"result not serializable: {exc}")
+                return
+            if applied is False:
+                logger.warning(
+                    "Job %d (%s): completion discarded - lease was lost mid-run.",
+                    job.id, job.kind,
+                )
             else:
                 logger.info("Job %d (%s) done.", job.id, job.kind)
 
@@ -204,13 +248,13 @@ class WorkerPool:
             return await outcome
         return outcome
 
-    def _record_failure(self, job, error: str) -> None:
+    async def _record_failure(self, job, error: str) -> None:
         if job.attempts >= job.max_attempts:
             logger.warning("Job %d (%s) exhausted after %d attempts: %s",
                            job.id, job.kind, job.attempts, error)
-            self.store.mark_exhausted(job.id, error)
+            await self._st(self.store.mark_exhausted, job.id, error, self.worker_id)
             return
         delay = retry_delay_s(job.attempts, self.backoff_base_s)
         logger.warning("Job %d (%s) attempt %d/%d failed: %s (retry in %.1fs)",
                        job.id, job.kind, job.attempts, job.max_attempts, error, delay)
-        self.store.mark_retry(job.id, error, delay)
+        await self._st(self.store.mark_retry, job.id, error, delay, self.worker_id)
