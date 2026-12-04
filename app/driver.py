@@ -11,10 +11,24 @@ import asyncio
 import random
 import time
 
-import pyautogui
+
+def _pa():
+    """pyautogui imported lazily: headless machines have no display."""
+    import pyautogui
+
+    return pyautogui
+
+
+def _pc():
+    """pyperclip imported lazily for the same reason."""
+    import pyperclip
+
+    return pyperclip
 
 
 class OSFormDriver:
+    """pyautogui/pyperclip are imported lazily inside methods so this
+    module can be imported on headless machines (CI) without a display."""
     """Fills Roblox's signup form via real OS input; human does the hold."""
 
     SIGNUP_URL = "https://www.roblox.com/createaccount"
@@ -53,9 +67,9 @@ class OSFormDriver:
             if not pos:
                 await asyncio.sleep(1.0)
                 continue
-            pyautogui.moveTo(int(pos["x"]), int(pos["y"]), duration=0.4)
+            _pa().moveTo(int(pos["x"]), int(pos["y"]), duration=0.4)
             time.sleep(0.2)
-            pyautogui.click()
+            _pa().click()
             time.sleep(0.3)
             return True
         return False
@@ -67,7 +81,7 @@ class OSFormDriver:
             if await self._os_click(sel, tries=1):
                 time.sleep(0.2)
                 pyperclip.copy(text)
-                pyautogui.hotkey("ctrl", "v")
+                _pc().hotkey("ctrl", "v")
                 time.sleep(0.4)
                 value = await self.page.evaluate(
                     f"() => {{ const els = Array.from(document.querySelectorAll('{sel}'));"
@@ -111,7 +125,7 @@ class OSFormDriver:
         await self.page.evaluate(
             "() => document.querySelector('#signup-username')?.focus()"
         )
-        pyautogui.press("enter")
+        _pa().press("enter")
         await self.page.wait_for_selector(
             "input[type=password]", state="visible", timeout=15000
         )

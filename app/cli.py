@@ -101,23 +101,39 @@ def cmd_signup(args) -> int:
         conn = connect(args.db)
         registrations = RS(conn)
         accounts = AS(conn)
-        check = await find_available(UsernameValidator(), max_attempts=15)
-        username = check.username
-        reg_id = registrations.create(username)
-        print(f"registration #{reg_id}: username {username}")
+
+        if args.resume:
+            # RESUME: reuse the record's username/password; the workflow
+            # skips steps that already happened (state-driven).
+            record = registrations.get(int(args.resume))
+            if record is None:
+                print(f"registration {args.resume} not found")
+                conn.close()
+                return 1
+            reg_id = record["id"]
+            print(f"resuming registration #{reg_id} ({record['state']}): "
+                  f"{record['username']}")
+        else:
+            check = await find_available(UsernameValidator(), max_attempts=15)
+            username = check.username
+            reg_id = registrations.create(username)
+            print(f"registration #{reg_id}: username {username}")
 
         async with BrowserManager(headless=False, timeout_ms=30000) as manager:
             session = await manager.new_session()
             driver = OSFormDriver(session.pages[0] if session.pages
                                   else await session.new_page())
-            workflow = RegistrationWorkflow(registrations, accounts, driver,
-                                            hold_timeout_s=args.hold_timeout)
+            workflow = RegistrationWorkflow(
+                registrations, accounts, driver,
+                hold_timeout_s=args.hold_timeout,
+                email_wait_s=args.email_wait,
+            )
             state = await workflow.run(reg_id, dry_run=args.dry_run)
             print(f"final state: {state}")
         conn.close()
+        return 0
 
-    asyncio.run(run())
-    return 0
+    return asyncio.run(run())
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -155,6 +171,10 @@ def main(argv: list[str] | None = None) -> int:
     signup_parser.add_argument("--dry-run", action="store_true",
                                help="Fill the form but skip submit (no account created).")
     signup_parser.add_argument("--hold-timeout", type=float, default=300.0)
+    signup_parser.add_argument("--resume", type=int, default=None,
+                               help="Resume an existing registration ID (reuse its username).")
+    signup_parser.add_argument("--email-wait", type=float, default=300.0,
+                               help="Seconds to watch the inbox for the verification email.")
 
     args = parser.parse_args(argv)
     dispatch = {

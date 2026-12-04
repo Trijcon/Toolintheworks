@@ -83,12 +83,16 @@ def test_set_status_verified_records_timestamp(accounts):
     assert row["verified_at"] is not None
 
 
-def test_export_json_and_csv(accounts):
-    accounts.create("user1", "pw1", email="a@mail.tm")
-    data = json.loads(accounts.export_json())
-    assert data[0]["username"] == "user1"
-    csv_out = accounts.export_csv()
-    assert "user1" in csv_out and "pw1" in csv_out
+def test_export_masks_passwords_by_default(accounts):
+    accounts.create("user1", "super_secret_pw", email="a@mail.tm",
+                    email_password="mail_secret")
+    data = json.loads(accounts.export_json(include_secrets=False))
+    assert data[0]["password"] == "***"
+    assert data[0]["email_password"] == "***"
+    assert "super_secret_pw" not in accounts.export_csv()
+
+    data_open = json.loads(accounts.export_json(include_secrets=True))
+    assert data_open[0]["password"] == "super_secret_pw"
 
 
 # -- registration store -----------------------------------------------------
@@ -166,6 +170,13 @@ class FakeDriver:
         self.username = None
         self.password = None
         self._challenge_shown = False
+        self.visited = []
+
+        class FakePage:
+            async def goto(self, url, wait_until="load"):
+                pass
+
+        self.page = FakePage()
 
     async def open_signup(self, goto=None):
         return None
@@ -206,8 +217,18 @@ class FakeMail:
         class M:
             address = "gen@mail.tm"
             password = "mailpw"
+            token = "mail-token"
 
         return M()
+
+    async def login(self, address, password):
+        return "mail-token"
+
+    async def wait_for_message(self, account, sender_contains=None, timeout_s=300):
+        return {
+            "text": "verify https://www.roblox.com/accountsettings/verify?ticket=abc",
+            "html": [],
+        }
 
 
 def test_workflow_happy_path_completes(tmp_path):
@@ -221,15 +242,16 @@ def test_workflow_happy_path_completes(tmp_path):
                                     mail_client=FakeMail())
     final = asyncio.run(workflow.run(reg_id))
 
-    assert final == "completed"
+    # full flow: signup -> hold cleared -> email handoff verified
+    assert final == "email_verified"
     record = registrations.get(reg_id)
-    assert record["state"] == "completed"
+    assert record["state"] == "email_verified"
     assert record["email"] == "gen@mail.tm"
     states = [h["state"] for h in record["history"]]
-    assert states[-1] == "completed"
-    # hold states only appear when a challenge actually appeared
+    assert states[-1] == "email_verified"
     account = accounts.get("user1")
     assert account is not None and account["password"]
+    assert account["status"] == "email_verified"
     conn.close()
 
 
@@ -265,6 +287,100 @@ def test_workflow_hold_timeout_fails(tmp_path):
     assert "hold not completed" in record["error"]
     # credentials recorded so a retry can reuse the username
     assert accounts.get("user1") is not None
+    conn.close()
+
+
+def test_workflow_resume_reuses_record_credentials(tmp_path):
+    """A restarted registration reuses the SAME username/password and
+    continues - it does not mint a new identity."""
+    conn = connect(str(tmp_path / "app.db"))
+    registrations = RegistrationStore(conn)
+    accounts = AccountStore(conn)
+    # a registration that already reached form_filled, with stored creds
+    reg_id = registrations.create("original_user", password="stored_pw",
+                                  state="form_filled")
+
+    class RecordingDriver(FakeDriver):
+        async def fill_username(self, username):
+            self.username = username
+            return True
+
+    driver = RecordingDriver(challenge_after_submit=True, clears=True)
+    workflow = RegistrationWorkflow(registrations, accounts, driver)
+    final = asyncio.run(workflow.run(reg_id))
+
+    assert final == "completed"
+    assert driver.username == "original_user"   # NOT a fresh generated name
+    assert driver.password == "stored_pw"       # reused stored credentials
+    # no duplicate registration was created
+    assert len(registrations.list_active()) == 0
+    conn.close()
+
+
+def test_workflow_email_handoff_verifies(tmp_path):
+    conn = connect(str(tmp_path / "app.db"))
+    registrations = RegistrationStore(conn)
+    accounts = AccountStore(conn)
+    reg_id = registrations.create("user1")
+
+    visited = []
+
+    class DriverWithVisit(FakeDriver):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+
+            class Page:
+                def __init__(self):
+                    self.visited = []
+
+                async def goto(self, url, wait_until="load"):
+                    self.visited.append(url)
+
+            self.page = Page()
+
+    class FakeMailWithMessage:
+        async def create_account(self):
+            class M:
+                address = "gen@mail.tm"
+                password = "mailpw"
+                token = "mail-token"
+
+            return M()
+
+        async def login(self, address, password):
+            return "mail-token"
+
+        async def wait_for_message(self, account, sender_contains=None, timeout_s=300):
+            return {
+                "text": "verify https://www.roblox.com/accountsettings/verify?ticket=abc",
+                "html": [],
+            }
+
+    driver = DriverWithVisit(challenge_after_submit=False)
+    workflow = RegistrationWorkflow(
+        registrations, accounts, driver,
+        mail_client=FakeMailWithMessage(), email_wait_s=5,
+    )
+    final = asyncio.run(workflow.run(reg_id))
+
+    assert final == "email_verified"
+    record = registrations.get(reg_id)
+    assert record["state"] == "email_verified"
+    assert driver.page.visited  # the verification link was visited in the browser
+    assert "roblox.com" in driver.page.visited[0]
+    account = accounts.get("user1")
+    assert account["status"] == "email_verified"
+
+
+def test_workflow_email_handoff_without_client_stays_completed(tmp_path):
+    conn = connect(str(tmp_path / "app.db"))
+    registrations = RegistrationStore(conn)
+    accounts = AccountStore(conn)
+    reg_id = registrations.create("user1")
+    driver = FakeDriver(challenge_after_submit=False)
+    workflow = RegistrationWorkflow(registrations, accounts, driver)
+    final = asyncio.run(workflow.run(reg_id))
+    assert final == "completed"  # no mail client -> handoff skipped
     conn.close()
 
 

@@ -20,7 +20,7 @@ dev = [
 ]
 
 [tool.setuptools]
-packages = ["browser", "roblox", "captcha", "mail", "fleet"]
+packages = ["app", "browser", "roblox", "captcha", "mail", "fleet"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

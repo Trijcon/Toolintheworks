@@ -7,6 +7,8 @@ RegistrationStore: registration lifecycle with validated state transitions
 and a full history for crash recovery and auditing.
 """
 
+from __future__ import annotations
+
 import csv
 import json
 import sqlite3
@@ -74,18 +76,33 @@ class AccountStore:
             )
             self._conn.commit()
 
-    def export_json(self) -> str:
-        return json.dumps(self.list(), indent=2, default=str)
+    MASKED = "***"
 
-    def export_csv(self) -> str:
+    def _masked(self, accounts: list[dict], include_secrets: bool) -> list[dict]:
+        if include_secrets:
+            return accounts
+        out = []
+        for account in accounts:
+            row = dict(account)
+            row["password"] = self.MASKED
+            row["email_password"] = self.MASKED
+            out.append(row)
+        return out
+
+    def export_json(self, include_secrets: bool = False) -> str:
+        return json.dumps(
+            self._masked(self.list(), include_secrets), indent=2, default=str
+        )
+
+    def export_csv(self, include_secrets: bool = False) -> str:
         import io
 
-        accounts = self.list()
+        rows = self._masked(self.list(), include_secrets)
         buf = io.StringIO()
         writer = csv.DictWriter(buf, fieldnames=list(EXPORT_COLUMNS))
         writer.writeheader()
-        for account in accounts:
-            writer.writerow({col: account.get(col, "") for col in EXPORT_COLUMNS})
+        for row in rows:
+            writer.writerow({col: row.get(col, "") for col in EXPORT_COLUMNS})
         return buf.getvalue()
 
 
@@ -96,15 +113,18 @@ class RegistrationStore:
         self._conn = conn
         self._lock = threading.Lock()
 
-    def create(self, username: str, email: str = "", email_password: str = "") -> int:
+    def create(self, username: str, email: str = "", email_password: str = "",
+               password: str = "", state: str = "created") -> int:
+        """Create a registration record. ``password`` and ``state`` support
+        resume (a restarted registration reuses the same credentials)."""
         ts = time.time()
         with self._lock:
             cur = self._conn.execute(
-                "INSERT INTO registrations (username, email, email_password, state, "
-                "history, error, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, '', ?, ?)",
-                (username, email, email_password, "created",
-                 json.dumps([{"state": "created", "at": ts, "note": ""}]), ts, ts),
+                "INSERT INTO registrations (username, email, email_password, password, "
+                "state, history, error, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, '', ?, ?)",
+                (username, email, email_password, password, state,
+                 json.dumps([{"state": state, "at": ts, "note": ""}]), ts, ts),
             )
             self._conn.commit()
             return cur.lastrowid
@@ -173,6 +193,14 @@ class RegistrationStore:
             record["history"] = json.loads(record["history"])
             out.append(record)
         return out
+
+    def store_password(self, reg_id: int, password: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE registrations SET password = ? WHERE id = ?",
+                (password, reg_id),
+            )
+            self._conn.commit()
 
     def attach_email(self, reg_id: int, email: str, email_password: str) -> None:
         with self._lock:

@@ -6,6 +6,9 @@ roblox_state*.json
 states/
 # Local scratch databases from demos/smoke tests
 smoke_fleet.db
+# Application database contains account credentials
+app.db
+states/
 
 # Logs
 *.log
