@@ -1,5 +1,7 @@
 playwright>=1.40.0
 python-dotenv>=1.0.0
+redis>=5.0
 
 # Development / tests
 pytest>=8.0
+fakeredis[lua]>=2.20

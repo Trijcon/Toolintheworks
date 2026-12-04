@@ -1,5 +1,11 @@
 # Environment secrets
 .env
+# Login state contains the .ROBLOSECURITY session cookie - treat like a password
+roblox_state*.json
+# Fleet identity cookie stores are session secrets too
+states/
+# Local scratch databases from demos/smoke tests
+smoke_fleet.db
 
 # Logs
 *.log
@@ -25,3 +31,21 @@ Thumbs.db
 # Playwright artifacts
 test-results/
 playwright-report/
+
+# Experiment artifacts
+captured_*.tmp
+captured_*.json
+captured_*.log
+osinput_steps/
+osinput_*.png
+osinput_*.log
+hold_*.png
+patchright_*.png
+signup_dump.tmp
+signup_fail.tmp
+capture_v*.log
+human_walk.log
+patchright_walk.log
+osinput_walk.log
+osinput_v2.log
+

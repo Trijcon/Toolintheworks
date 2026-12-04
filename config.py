@@ -6,12 +6,14 @@ automatically when present):
     BROWSER_TYPE      chromium | firefox | webkit   (default: chromium)
     BROWSER_HEADLESS  true/false                    (default: false)
     BROWSER_TIMEOUT   navigation timeout in ms      (default: 30000)
+    ROBLOX_USERNAME   optional login username       (default: "")
     ROBLOX_EMAIL      optional login email          (default: "")
     ROBLOX_PASSWORD   optional login password       (default: "")
+    TWOCAPTCHA_API_KEY optional 2Captcha key        (default: "")
 
-Credentials are optional and kept separate from browser configuration:
-browser-only commands such as `python main.py test` and `python main.py
-browser` run without any Roblox email or password.
+Credentials are optional and kept separate from browser configuration.
+Browser-only commands (`test`, `browser`) need none of them; `login` needs a
+username or email plus the password; captcha solving needs the API key.
 """
 
 import os
@@ -37,14 +39,27 @@ class BrowserConfig:
 
 @dataclass(frozen=True)
 class Credentials:
-    """Optional Roblox credentials. Only needed for account/login flows."""
+    """Optional Roblox credentials. Needed by the login/signup flows only."""
 
+    username: str = ""
     email: str = ""
     password: str = ""
 
     @property
     def is_complete(self) -> bool:
-        return bool(self.email and self.password)
+        """True when there is an identity (username or email) and a password."""
+        return bool(self.password and (self.username or self.email))
+
+
+@dataclass(frozen=True)
+class ApiKeys:
+    """Optional third-party service keys."""
+
+    twocaptcha: str = ""
+
+    @property
+    def has_twocaptcha(self) -> bool:
+        return bool(self.twocaptcha)
 
 
 def _env(key: str, default: str = "") -> str:
@@ -94,9 +109,23 @@ def load_browser_config() -> BrowserConfig:
 
 
 def load_credentials() -> Credentials:
-    """Load optional Roblox credentials (ROBLOX_EMAIL / ROBLOX_PASSWORD)."""
+    """Load optional Roblox credentials.
+
+    ``ROBLOX_PASSWORD`` (the previous ``ROBLX_PASSWORD`` variable was a typo
+    and is no longer read).
+    """
     load_dotenv()
-    return Credentials(email=_env("ROBLOX_EMAIL"), password=_env("ROBLOX_PASSWORD"))
+    return Credentials(
+        username=_env("ROBLOX_USERNAME"),
+        email=_env("ROBLOX_EMAIL"),
+        password=_env("ROBLOX_PASSWORD"),
+    )
+
+
+def load_api_keys() -> ApiKeys:
+    """Load optional service keys (TWOCAPTCHA_API_KEY)."""
+    load_dotenv()
+    return ApiKeys(twocaptcha=_env("TWOCAPTCHA_API_KEY"))
 
 
 if __name__ == "__main__":

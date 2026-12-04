@@ -131,6 +131,15 @@ def test_each_session_gets_its_own_context_and_closes_only_it(fake_playwright):
     assert session_b.is_closed
 
 
+def test_new_session_forwards_context_kwargs(fake_playwright):
+    async def scenario():
+        async with BrowserManager() as manager:
+            return await manager.new_session(storage_state="state.json")
+
+    session = asyncio.run(scenario())
+    assert session.context.init_kwargs == {"storage_state": "state.json"}
+
+
 def test_manager_still_shuts_down_after_session_errors(fake_playwright):
     async def scenario():
         async with BrowserManager() as manager:
