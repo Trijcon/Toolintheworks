@@ -112,6 +112,107 @@ at every step. Nothing leaves the machine.
 `workflow run signup --profile NAME` runs a workflow in a persistent
 profile. `profiles/` holds real sessions and is gitignored, like `states/`.
 
+### Keeping sessions alive: the session manager
+
+```bash
+python -m fleet sessions manage --init                    # writes sessions.toml
+python -m fleet sessions manage --config sessions.toml   # runs until stopped
+python -m fleet sessions metrics [--json]
+```
+
+The manager creates the profiles its configuration lists and gives each
+one its rules (durations are written like `30m`, `6h`, `30d`):
+
+| Rule                | Meaning                                                     |
+|---------------------|-------------------------------------------------------------|
+| `maintain_every`    | open it, check it, snapshot it (`"never"` switches it off)  |
+| `expires_after`     | retire the session at this age                              |
+| `renew_after`       | report "due for renewal" from this age                      |
+| `snapshot_every`    | snapshot after every N good maintenances (0 = never)        |
+| `keep_snapshots`    | automatic snapshots kept per profile (0 = all)              |
+| `open_attempts`     | tries to open it before a failed open counts (default 2)    |
+| `on_unhealthy`      | `restore` \| `recreate` \| `retire` \| `ignore`              |
+| `replace_on_retire` | a retired profile continues as a fresh session              |
+
+A round opens each due profile (several at a time, each in its own
+browser), checks that a health page loads, snapshots it, and puts it right
+when it is not healthy. A start that fails is tried `open_attempts` times
+before it counts: Chromium quarantines a damaged file and starts again by
+itself, and restoring a profile that would have started costs it
+everything since its last snapshot. A maintenance a crash left in the
+middle is checked first on restart. One manager runs per profile root, and
+a profile another process holds is skipped and stays due.
+
+Everything is written to `profiles.db` and to `events.jsonl` (one JSON
+line per event); `sessions metrics` adds it up: runs, unhealthy,
+restored, retired, mean and longest duration.
+
+### Measuring what an age really is
+
+`python -m fleet sessions experiment` restores one session at 1, 7, 30, 90
+and 365 days older and measures four clocks separately: the page's clock
+(moved by the test), the real time elapsed (seconds), cookie expiration
+(the browser's own clock, after an aged restore) and the server's view of
+the session age (never moved). It shows the limit plainly: a test can age
+the browser's side of a session, not the server's.
+
+### Does the workflow complete? (measured)
+
+```bash
+python -m app acceptance --repeat 3 --json results.json
+```
+
+A real account flow - visit, sign up, verify, log in, then close the
+browser and reopen it and still be signed in - through the project's own
+workflow engine and run store, on the bundled local test site, for every
+kind of session. Per scenario it reports attempts, how many ended
+completed, the time, human interventions, what recovered, and why anything
+stopped. `--repeat` runs every scenario that many times on fresh profiles.
+
+Measured on 2026-12-05 (Windows, headless Chromium, `--repeat 3`; 75 runs
+in 196 s, the longest 8.4 s):
+
+| Scenario                              | Ended completed | Time   | What happened |
+|---------------------------------------|-----------------|--------|---------------|
+| fresh session                         | 0 of 6          | 18.6 s | the account flow works; a session without a profile cannot survive a restart |
+| persistent profile                    | 4 of 4          | 7.7 s  | first run 3.3 s; again 1.6 s, already signed in |
+| restored 1 day older                  | 3 of 3          | 4.6 s  | still signed in |
+| restored 30, 90, 365 days older       | 3 of 3 each     | 28.2 s | cookies expired; logged in again after 2 gate waits |
+| profile with its own locale and agent | 2 of 2          | 4.7 s  | the page saw the profile's user agent and language |
+| crash mid-run, then resume            | 3 of 3          | 7.3 s  | resumed at the interrupted step; 3 of 6 steps re-run |
+| crash after a checkpoint, then resume | 3 of 3          | 13.9 s | signed-in state on disk; 2 of 7 steps re-run |
+| damaged file, the manager first       | 6 of 6          | 14.1 s | opened on the second try; nothing restored |
+| damaged file, the workflow first      | 6 of 6          | 22.5 s | the engine's own retry carried the run |
+| profile that will not open            | 6 of 6          | 39.2 s | the run fails for good; the manager's restore brings the session back |
+| human gate                            | 3 of 3          | 9.7 s  | blocked; still blocked when resumed with nothing changed; done after one person's help |
+| human gate, a session the site knows  | 3 of 3          | 4.6 s  | never asked |
+| site refuses logins, then recovers    | 3 of 3          | 21.1 s | failed after 6 attempts; resumed at that step |
+
+Three human interventions, one per human gate. This is a site the tool
+controls: it shows what the engine does under each condition, not what
+any other site allows.
+
+The engine parks a blocked run with the step's own reason and resumes it
+at that step. A *failed* run stays failed until it is resumed with
+`WorkflowEngine.execute(..., retry_failed=True)`, which continues at the
+failed step (the acceptance suite does that once the site recovers).
+`workflow resume` for the signup workflow still re-runs it from the start
+with the same identity.
+
+### What a crash keeps, and the checkpoint
+
+The browser does not write a cookie to disk as soon as it gets it. In a
+direct test, a browser killed hard 0 s or 12 s after receiving a session
+cookie left none on disk - after another page load or another API call
+just the same - while one killed 35 s later did. A clean close writes it
+at once. So after a hard kill, a session that changed in the last half
+minute may be gone. `browser.acceptance.step_checkpoint` closes and
+reopens the profile right after the login step for that reason, and any
+workflow that changes a session and may be interrupted should do the same.
+A run that is merely interrupted is a different matter: the engine
+persists every finished step, and the resume picks up at the first step
+without a success.
+
 ## Tests
 
 ```bash
@@ -119,9 +220,10 @@ python -m pytest -q
 ```
 
 Offline by design: Playwright, 2Captcha, mail.tm and Redis are all faked,
-so the suite needs no browser, network, keys or server (420+ tests). One
-file is opt-in and starts a real headless Chromium - against the bundled
-local test site only:
+so the suite needs no browser, network, keys or server (539 tests). One
+file is opt-in and starts a real headless Chromium, against the bundled
+local test site only: the session lifecycle, the session manager, the age
+experiment and the whole acceptance suite (12 tests, about 2 minutes):
 
 ```bash
 TOOLINTHEWORKS_LIVE=1 python -m pytest tests/test_sessions_live.py

@@ -293,3 +293,59 @@ def test_step_result_fields_are_plain_values():
     assert dataclasses.asdict(StepResult.ok()) == {
         "succeeded": True, "error": "", "is_permanent": False,
         "is_blocked": False, "blocked_reason": ""}
+
+
+# -- what a parked or failed run says and where it resumes ----------------------
+
+
+def test_a_blocked_run_carries_the_steps_own_reason():
+    async def gate(ctx):
+        return StepResult.blocked("waiting for the payout to clear")
+
+    engine = make_engine()
+    run_id = asyncio.run(engine.store.create_run("wf"))
+    spec = WorkflowSpec(name="wf", steps=[StepSpec(name="gate", action=gate)])
+
+    assert asyncio.run(engine.execute(run_id, spec, {})) == "blocked"
+    run = asyncio.run(engine.store.get_run(run_id))
+    assert run["blocked_reason"] == "waiting for the payout to clear"
+    assert run["current_step"] == "gate"
+
+
+def test_a_failed_run_stays_failed_until_resumed_at_its_failed_step():
+    calls = []
+    broken = True
+
+    async def first(ctx):
+        calls.append("first")
+        return StepResult.ok()
+
+    async def flaky(ctx):
+        calls.append("flaky")
+        return StepResult.transient("site down") if broken else StepResult.ok()
+
+    async def last(ctx):
+        calls.append("last")
+        return StepResult.ok()
+
+    engine = make_engine()
+    run_id = asyncio.run(engine.store.create_run("wf"))
+    spec = WorkflowSpec(name="wf", steps=[
+        StepSpec(name="first", action=first),
+        StepSpec(name="flaky", action=flaky, max_attempts=2, backoff_s=0),
+        StepSpec(name="last", action=last),
+    ])
+    assert asyncio.run(engine.execute(run_id, spec, {})) == "failed"
+    assert calls == ["first", "flaky", "flaky"]
+
+    # a failure is a decision to stop: resuming does not un-fail it by default
+    broken = False
+    assert asyncio.run(engine.execute(run_id, spec, {})) == "failed"
+    assert calls == ["first", "flaky", "flaky"]
+
+    # asked to retry, the run resumes at the failed step; the success
+    # before it is kept and not done again
+    assert asyncio.run(engine.execute(run_id, spec, {}, retry_failed=True)) == "completed"
+    assert calls == ["first", "flaky", "flaky", "flaky", "last"]
+    run = asyncio.run(engine.store.get_run(run_id))
+    assert run["steps"]["first"]["attempts"] == 1 and run["steps"]["flaky"]["attempts"] == 1

@@ -8,6 +8,7 @@ restart is checked against a real browser in test_sessions_live.py.
 
 import asyncio
 import json
+import shutil
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -416,6 +417,17 @@ def test_wipe_empties_the_directory_but_keeps_it(store):
     assert list((store.root / "t").iterdir()) == []
 
 
+def test_wipe_replaces_a_file_that_took_the_profiles_place(store):
+    profile = store.create("t")
+    shutil.rmtree(store.root / "t")
+    (store.root / "t").write_text("not a folder", encoding="utf-8")
+
+    asyncio.run(wipe(profile))
+
+    assert (store.root / "t").is_dir()
+    assert list((store.root / "t").iterdir()) == []
+
+
 def test_wipe_gives_up_clearly_on_a_locked_directory(store, monkeypatch):
     import pathlib
 
@@ -677,4 +689,4 @@ def test_proxy_urls_and_names():
     assert format_policy({}) == "not managed (no session manager policy)"
     assert format_policy({"maintain_every_s": 21600, "expires_after_s": 0}) == (
         "maintain every 6h, expires after never, renew after never, snapshot every never, "
-        "keep all, on unhealthy: restore, replace on retire: yes")
+        "keep all, on unhealthy: restore, replace on retire: yes, open tries: 2")

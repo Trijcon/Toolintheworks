@@ -10,6 +10,7 @@ Usage:
     python -m app workflow run signup --profile NAME  # ... in a persistent browser profile
     python -m app workflow resume <RUN_ID>            # resume blocked/failed
     python -m app workflow status [RUN_ID]
+    python -m app acceptance [--repeat 3]       # measured on the bundled local test site
 """
 
 import argparse
@@ -455,6 +456,66 @@ def cmd_workflow_status(args) -> int:
     return 0
 
 
+def cmd_acceptance(args) -> int:
+    """Measure the workflow on the bundled local test site.
+
+    Real browsers and the real workflow engine, but nothing but 127.0.0.1:
+    the result says what the tool does on a site it controls, not what any
+    other site allows.
+    """
+    import json
+    import shutil
+    import tempfile
+
+    from browser.acceptance import crash_in_subprocess, format_suite, run_acceptance_suite
+    from browser.profiles import ProfileStore
+
+    try:
+        ages = tuple(float(part) for part in args.ages.split(",") if part.strip())
+    except ValueError:
+        print(f"acceptance: --ages must be days, like 1,30,90,365 (got {args.ages!r})",
+              file=sys.stderr)
+        return 2
+    if args.repeat < 1:
+        print("acceptance: --repeat must be 1 or more", file=sys.stderr)
+        return 2
+    if args.work:
+        work = Path(args.work)
+        work.mkdir(parents=True, exist_ok=True)
+        keep = True
+    else:
+        work = Path(tempfile.mkdtemp(prefix="toolintheworks-acceptance-"))
+        keep = args.keep
+    print(f"Working directory: {work}" + ("" if keep else " (removed afterwards)"))
+
+    async def measure():
+        conn = connect(str(work / "runs.db"))
+        try:
+            with ProfileStore(work / "profiles") as store:
+                return await run_acceptance_suite(
+                    store, run_store=WorkflowRunStore(conn), db_path=str(work / "runs.db"),
+                    login_min_age_s=args.gate, ages=ages, repeat=args.repeat,
+                    headless=not args.headed,
+                    crash_command=None if args.no_crash else crash_in_subprocess,
+                    say=lambda line: print(line, flush=True))
+        finally:
+            conn.close()
+
+    try:
+        results = asyncio.run(measure())
+    except Exception as exc:
+        print(f"acceptance: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        if not keep:
+            shutil.rmtree(work, ignore_errors=True)
+    print(format_suite(results))
+    if args.json:
+        Path(args.json).write_text(json.dumps(results, indent=2), encoding="utf-8")
+        print(f"Every run's measurements: {args.json}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="app", description="Application layer CLI.")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -527,6 +588,30 @@ def main(argv: list[str] | None = None) -> int:
     wstatus_p.add_argument("--status", default=None, help="Filter by status.")
     wstatus_p.add_argument("--db", default="app.db")
 
+    acc_p = subparsers.add_parser(
+        "acceptance",
+        help="Measure the workflow on the bundled local test site (real browsers, "
+             "127.0.0.1 only) across fresh, persistent, aged, crashed, damaged and "
+             "gated sessions.")
+    acc_p.add_argument("--repeat", type=int, default=1,
+                       help="How many times to run each repeatable scenario "
+                            "(a rate needs more than one run).")
+    acc_p.add_argument("--ages", default="1,30,90,365",
+                       help="Ages in days at which the signed-in state is restored.")
+    acc_p.add_argument("--gate", type=float, default=1.5,
+                       help="The site's trust gate in seconds: how old a server session "
+                            "must be before it may log in.")
+    acc_p.add_argument("--headed", action="store_true", help="Show the browsers.")
+    acc_p.add_argument("--no-crash", action="store_true",
+                       help="Skip the crash-in-another-process scenario.")
+    acc_p.add_argument("--work", default=None,
+                       help="Directory for the profiles and the run database "
+                            "(default: a temporary one, removed afterwards).")
+    acc_p.add_argument("--keep", action="store_true",
+                       help="Keep the temporary working directory.")
+    acc_p.add_argument("--json", default=None,
+                       help="Also write every run's measurements to this file.")
+
     args = parser.parse_args(argv)
     dispatch = {
         ("accounts", "list"): cmd_accounts_list,
@@ -542,6 +627,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_workflow_run(args)
     if args.command == "workflow" and args.action == "resume":
         return cmd_workflow_resume(args)
+    if args.command == "acceptance":
+        return cmd_acceptance(args)
     handler = dispatch.get((args.command, getattr(args, "action", None)))
     if handler is None:
         parser.print_usage()

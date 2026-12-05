@@ -309,13 +309,53 @@ def test_a_browser_that_cannot_start_on_the_profile_is_recovered(fake_playwright
                                                                  visits):
     m = manager(store, clock, config("a"))
     round(m)
-    fake_playwright.playwright.chromium.launch_script = [RuntimeError("profile is broken")]
+    # it does not start on either try (the check after the restore does)
+    fake_playwright.playwright.chromium.launch_script = [RuntimeError("profile is broken")] * 2
     clock.advance(3601)
 
     [result] = round(m)
 
     assert (result["health"], result["action"]) == ("unhealthy", "restored")
     assert "profile is broken" in result["error"]
+
+
+def test_a_start_that_fails_once_is_tried_again_before_any_recovery(
+        fake_playwright, store, clock, visits):
+    waits = []
+
+    async def sleep(seconds):
+        waits.append(seconds)
+
+    m = manager(store, clock, config("a"), sleep=sleep)
+    round(m)
+    # Chromium quarantines a damaged file and starts again the next time
+    fake_playwright.playwright.chromium.launch_script = [RuntimeError("one bad start")]
+    clock.advance(3601)
+
+    [result] = round(m)
+
+    assert result["health"] == "ok"
+    assert result["action"].startswith("opened on attempt 2; snapshot ")
+    assert "one bad start" not in result["error"]
+    assert store.get("a").restores == 0              # a healthy profile was not thrown away
+    assert waits == [session_manager.OPEN_RETRY_S]
+
+
+def test_open_attempts_decides_how_many_starts_count(fake_playwright, store, clock, visits):
+    m = manager(store, clock, config("a", policy={"open_attempts": 1}))
+    round(m)
+    fake_playwright.playwright.chromium.launch_script = [RuntimeError("bad")]
+    clock.advance(3601)
+
+    [result] = round(m)
+
+    assert (result["health"], result["action"]) == ("unhealthy", "restored")
+
+
+def test_open_attempts_must_be_a_whole_number_of_at_least_one():
+    assert policy_from({"open_attempts": 3})["open_attempts"] == 3
+    with pytest.raises(ValueError, match="open_attempts must be a whole number, 1 or more"):
+        policy_from({"open_attempts": 0})
 
 
 def test_health_expectations_are_checked_against_what_the_page_reports(fake_playwright, store,
@@ -337,6 +377,12 @@ def test_on_unhealthy_retire_ends_the_session(fake_playwright, store, clock, vis
     assert result["action"] == "retired" and result["generation"] == 2
     assert store.get("a").generation == 2 and store.get("a").status == ACTIVE
     assert store.metrics()["totals"]["retired"] == 1
+    # the round that retired the old session is not also a failed maintenance
+    # of the new one: its record starts clean, and it is due at once
+    fresh = store.get("a")
+    assert fresh.failures == 0 and fresh.last_maintenance_at is None
+
+    assert [r["health"] for r in round(m)] == ["ok"]
 
 
 def test_on_unhealthy_ignore_leaves_the_profile_alone(fake_playwright, store, clock, visits):
@@ -431,14 +477,36 @@ def test_retirement_without_replacement_leaves_a_retired_record(fake_playwright,
     m = manager(store, clock, config("a", policy={"expires_after_s": 7200.0,
                                                   "replace_on_retire": False}))
     round(m)
+    last_good = store.get("a").last_maintenance_at
     clock.advance(7201)
 
     assert [r["health"] for r in round(m)] == ["retired"]
     profile = store.get("a")
     assert (profile.status, profile.generation) == (RETIRED, 1)
     assert profile.retired_at is not None
+    # the retirement is in the ledger once (retire wrote it): the round that
+    # found it did not also count as a failed maintenance
+    assert profile.failures == 0 and profile.maintenances == 1
+    assert profile.last_maintenance_at == last_good
     clock.advance(7201)
     assert round(m) == []                                   # nothing left to maintain
+
+
+def test_the_store_stamps_with_the_managers_clock(fake_playwright, store, clock):
+    """The store's "now" is the manager's clock: a round run under a moved
+    clock is stamped with that time, in the profile and in the ledger."""
+    m = manager(store, clock, config("a"))
+    round(m)
+    clock.advance(3 * 86400)
+
+    round(m)
+
+    profile = store.get("a")
+    assert profile.last_maintenance_at == pytest.approx(clock.now())
+    assert profile.last_maintenance_at > time.time() + 2 * 86400       # not the wall clock's
+    [newest] = [run for run in store.runs("a") if run["started_at"] > time.time() + 86400]
+    assert newest["started_at"] == pytest.approx(clock.now(), abs=5)
+    assert len(store.runs("a")) == 2                                  # and only two runs on record
 
 
 # --- restarts, parallelism, the loop ---------------------------------------------
@@ -503,9 +571,14 @@ def test_the_loop_rounds_on_the_interval_until_stopped(fake_playwright, store, c
 def test_one_manager_per_profile_root(fake_playwright, store, clock):
     holder = FileLock(store.manager_lock_path)
     holder.acquire(purpose="another manager")
+
+    async def between_rounds(seconds):
+        # reached only if the lock was not taken: fail here, not by polling for ever
+        raise AssertionError("a second manager started on a root that is already managed")
+
     try:
         with pytest.raises(ProfileInUseError, match="session manager"):
-            asyncio.run(manager(store, clock, config("a")).run_forever())
+            asyncio.run(manager(store, clock, config("a"), sleep=between_rounds).run_forever())
     finally:
         holder.release()
 

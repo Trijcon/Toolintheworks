@@ -221,7 +221,8 @@ def format_policy(policy: dict) -> str:
             f"snapshot every {policy.get('snapshot_every') or 'never'}, "
             f"keep {policy.get('keep_snapshots') or 'all'}, "
             f"on unhealthy: {policy.get('on_unhealthy', 'restore')}, "
-            f"replace on retire: {'yes' if policy.get('replace_on_retire', True) else 'no'}")
+            f"replace on retire: {'yes' if policy.get('replace_on_retire', True) else 'no'}, "
+            f"open tries: {policy.get('open_attempts', 2)}")
 
 
 class ProfileStore:
@@ -745,35 +746,68 @@ async def open_profile(
 ):
     """Launch the profile's browser; yields ``(profile, session)``.
 
-    The profile is claimed for the time being (see :func:`claim_profile`).
+    The profile is claimed for the time being (see :func:`claim_profile`)
+    and the browser is launched through :func:`launch_profile`, which a
+    run that holds its own claim can also call by itself.
     Leaving the block closes the browser, which writes the session back
     to the profile directory. ``clock`` is installed on the first page
     before anything is loaded into it; only a test profile may have one.
     Only the profile's own browser is started - no shared one.
     """
     store.get(name)  # an unknown name fails here, before anything is launched
-    async with claim_profile(store, name, purpose=reason) as profile:
-        if clock is not None and profile.kind != TEST:
-            raise ClockNotAuthorizedError(
-                f"Simulated time is limited to test profiles, and {name!r} is a live one. "
-                f"Create it with: python -m fleet sessions create {name} --test"
-            )
-        opened = (str(store.lock_path(name)), id(asyncio.current_task()))
-        if opened in _open_now:
-            # Chromium would refuse a second browser on one directory anyway
-            raise ProfileInUseError(
-                f"Profile {name!r} is already open in this process; close it first.")
-        _open_now.add(opened)
-        try:
-            async with BrowserManager(headless=headless, timeout_ms=timeout_ms,
-                                      browser_type=browser_type, shared=False) as manager:
-                session = await manager.persistent_session(profile.path, **profile.launch_options)
-                profile = store.record_open(profile, reason=reason)
-                if clock is not None:
-                    await clock.install(session.pages[0])
-                yield profile, session
-        finally:
-            _open_now.discard(opened)
+    async with claim_profile(store, name, purpose=reason):
+        async with launch_profile(store, name, reason=reason, headless=headless,
+                                  timeout_ms=timeout_ms, browser_type=browser_type,
+                                  clock=clock) as opened:
+            yield opened
+
+
+@asynccontextmanager
+async def launch_profile(
+    store: ProfileStore,
+    name: str,
+    *,
+    reason: str = "visit",
+    headless: bool = True,
+    timeout_ms: int = 30000,
+    browser_type: str = "chromium",
+    clock: PageClock | None = None,
+):
+    """Launch the profile's browser on a claim this task already holds.
+
+    The half under :func:`open_profile`. A run that holds the claim for
+    its whole duration (``async with claim_profile(...)``) can close the
+    browser and open it again mid-run - a restart - and every open is
+    still checked and recorded like any other. Yields
+    ``(profile, session)``; leaving the block closes the browser, which
+    writes the session back to the profile directory.
+    """
+    profile = store.get(name)
+    if clock is not None and profile.kind != TEST:
+        raise ClockNotAuthorizedError(
+            f"Simulated time is limited to test profiles, and {name!r} is a live one. "
+            f"Create it with: python -m fleet sessions create {name} --test"
+        )
+    opened = (str(store.lock_path(name)), id(asyncio.current_task()))
+    if opened not in _claimed:
+        raise RuntimeError(
+            f"launch_profile needs the claim on {name!r} held by this task; "
+            "use open_profile, or claim_profile around the whole run.")
+    if opened in _open_now:
+        # Chromium would refuse a second browser on one directory anyway
+        raise ProfileInUseError(
+            f"Profile {name!r} is already open in this process; close it first.")
+    _open_now.add(opened)
+    try:
+        async with BrowserManager(headless=headless, timeout_ms=timeout_ms,
+                                  browser_type=browser_type, shared=False) as manager:
+            session = await manager.persistent_session(profile.path, **profile.launch_options)
+            profile = store.record_open(profile, reason=reason)
+            if clock is not None:
+                await clock.install(session.pages[0])
+            yield profile, session
+    finally:
+        _open_now.discard(opened)
 
 
 async def visit(session: Session, url: str, *, wait_until: str = "domcontentloaded") -> dict:
@@ -990,12 +1024,15 @@ async def wipe(profile: Profile) -> None:
     last: OSError | None = None
     for _ in range(WIPE_ATTEMPTS):
         try:
+            if path.is_symlink() or (path.exists() and not path.is_dir()):
+                path.unlink()         # something that is not a folder sits in its place
             if path.exists():
                 for entry in path.iterdir():
                     if entry.is_dir() and not entry.is_symlink():
                         shutil.rmtree(entry)
                     else:
                         entry.unlink()
+            path.mkdir(parents=True, exist_ok=True)
             return
         except OSError as exc:
             last = exc  # Windows releases Chromium's files a moment after it exits

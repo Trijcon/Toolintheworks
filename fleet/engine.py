@@ -10,15 +10,19 @@ a StepResult:
     StepResult.ok()                 -> step succeeded
     StepResult.transient(error)     -> auto-retry with backoff (bounded)
     StepResult.permanent(error)     -> fail the workflow immediately
-    StepResult.blocked(reason)      -> external service requires human
-                                       verification: park the workflow in a
-                                       BLOCKED state; resume re-runs the
-                                       step (first-class, not a dependency)
+    StepResult.blocked(reason)      -> something outside the workflow has
+                                       to happen first (typically a
+                                       person): park the workflow in a
+                                       BLOCKED state carrying the step's
+                                       own reason; resume re-runs the step
+                                       (first-class, not a dependency)
 
 The engine persists step outcomes after every attempt through a minimal
 store protocol (see app.runs.WorkflowRunStore), so runs RESUME after
 crashes or restarts from the first non-success step. Blocked steps are
-re-evaluated fresh on resume.
+re-evaluated fresh on resume. A FAILED run stops at its failed step until
+``execute(..., retry_failed=True)`` resumes it there - the steps before
+it keep their success.
 """
 
 import asyncio
@@ -111,7 +115,8 @@ class WorkflowEngine:
         self.store = store
         self.scan_limit = scan_limit
 
-    async def execute(self, run_id: int, spec: WorkflowSpec, ctx: dict) -> str:
+    async def execute(self, run_id: int, spec: WorkflowSpec, ctx: dict,
+                      *, retry_failed: bool = False) -> str:
         run = await self.store.get_run(run_id)
         if run is None:
             raise ValueError(f"workflow run {run_id} not found")
@@ -124,8 +129,16 @@ class WorkflowEngine:
             if st.get("status") == "blocked":
                 st["status"] = "pending"
                 st["attempts"] = 0
+        if retry_failed:
+            # a FAILED run resumes at its failed step, with fresh attempts;
+            # the steps before it keep their success. Opt-in: a failure is
+            # a decision to stop until someone decides to go on.
+            for st in steps.values():
+                if st.get("status") == StepStatus.FAILED:
+                    st["status"] = "pending"
+                    st["attempts"] = 0
         await self.store.set_steps(run_id, steps)
-        if status == WorkflowState.BLOCKED:
+        if status == WorkflowState.BLOCKED or (retry_failed and status == WorkflowState.FAILED):
             await self.store.set_status(run_id, WorkflowState.RUNNING)
 
         for idx, step in enumerate(spec.steps):
@@ -141,9 +154,12 @@ class WorkflowEngine:
 
             outcome = await self._run_step(run_id, step, ctx, st.get("attempts", 0))
             if outcome == "blocked":
+                # the run carries the step's own reason, whatever it is
+                stored = (await self.store.get_run(run_id)) or {}
+                reason = stored.get("steps", {}).get(step.name, {}).get("error") or "blocked"
                 await self.store.set_status(
                     run_id, WorkflowState.BLOCKED, current_step=step.name,
-                    blocked_reason="external human verification required",
+                    blocked_reason=reason,
                 )
                 return WorkflowState.BLOCKED
             if outcome == "failed":

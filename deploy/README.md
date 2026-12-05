@@ -115,11 +115,24 @@ the account.
 ./.venv/bin/python -m fleet sessions demo        # the whole lifecycle on a local test site
 ./.venv/bin/python -m fleet sessions create main
 xvfb-run -a ./.venv/bin/python -m app workflow run signup --profile main
+
+# keep profiles alive in the background (inside tmux), and look at the record
+./.venv/bin/python -m fleet sessions manage --init
+./.venv/bin/python -m fleet sessions manage --config sessions.toml
+./.venv/bin/python -m fleet sessions metrics
+
+# does the workflow complete? measured on the local test site, real browsers
+./.venv/bin/python -m app acceptance --repeat 3 --json acceptance.json
 ```
 
 `sessions` opens its browser headless, so it needs no `xvfb-run`. A
 profile keeps whatever its runs leave in `profiles/<name>/` (gitignored -
 it holds sessions). `python -m fleet sessions --help` lists the rest.
+
+Not yet run on a server: the session manager, the age experiment and the
+acceptance suite have only been exercised on Windows (Python 3.13). Run
+`acceptance` once on the host before relying on them there - it needs no
+keys, proxy or network.
 
 ## Distributed fleet (optional)
 

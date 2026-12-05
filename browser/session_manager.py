@@ -67,7 +67,11 @@ DEFAULT_POLICY = {
     "keep_snapshots": 3,                   # automatic snapshots kept per profile
     "on_unhealthy": "restore",
     "replace_on_retire": True,
+    "open_attempts": 2,                    # tries to open it before a failed open counts
 }
+
+# how long to wait before opening a profile again after it did not start
+OPEN_RETRY_S = 1.0
 
 # configuration key -> policy key, for the settings written as durations
 _DURATION_KEYS = {
@@ -75,7 +79,8 @@ _DURATION_KEYS = {
     "expires_after": "expires_after_s",
     "renew_after": "renew_after_s",
 }
-_COUNT_KEYS = ("snapshot_every", "keep_snapshots")
+_COUNT_KEYS = ("snapshot_every", "keep_snapshots", "open_attempts")
+_MINIMUM = {"snapshot_every": 0, "keep_snapshots": 0, "open_attempts": 1}
 
 STARTER_CONFIG = """# Session manager configuration.
 # Created by:  python -m fleet sessions manage --init
@@ -97,6 +102,7 @@ expires_after = "30d"        # retire the session at this age
 renew_after = "7d"           # report "due for renewal" from this age
 snapshot_every = 1           # snapshot after every N good maintenances (0 = never)
 keep_snapshots = 3           # automatic snapshots to keep per profile (0 = all)
+open_attempts = 2            # tries to open the profile before a failed open counts
 on_unhealthy = "restore"     # restore | recreate | retire | ignore
 replace_on_retire = true     # a retired profile continues as a fresh session
 
@@ -145,8 +151,9 @@ def policy_from(raw: dict) -> dict:
     for key in _COUNT_KEYS:
         if key in raw:
             value = raw[key]
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ValueError(f"{key} must be a whole number, 0 or more.")
+            least = _MINIMUM[key]
+            if isinstance(value, bool) or not isinstance(value, int) or value < least:
+                raise ValueError(f"{key} must be a whole number, {least} or more.")
             policy[key] = value
     if "on_unhealthy" in raw:
         if raw["on_unhealthy"] not in ON_UNHEALTHY:
@@ -295,6 +302,7 @@ class SessionManager:
         self.now = now                    # decides what is due
         store.now = now                   # ...and stamps the record
         self.sleep = sleep
+        self.open_retry_s = OPEN_RETRY_S  # between two tries to open a profile
         self.monotonic = monotonic        # measures how long things took
         self._say = say or (lambda line: None)
         self._specs = {spec.name: spec for spec in config.profiles}
@@ -403,21 +411,24 @@ class SessionManager:
         health, failure = None, None
         try:
             try:
-                async with open_profile(self.store, profile.name, reason=f"maintain:{trigger}",
-                                        headless=self.headless) as (_, session):
-                    health = await check_health(session, spec)
-                    if health["ok"]:
-                        outcome["health"] = "ok"
-                        if health.get("origin"):
-                            # loading the health page was a real visit: it is on record
-                            store_recorded = self.store.record_visits(
-                                self.store.get(profile.name), 1, origins=[health["origin"]])
-                            outcome["visits"] = store_recorded.visits
-                        outcome["action"] = await self._snapshot_if_due(profile, session)
+                async def keep(session, found, attempt):
+                    outcome["health"] = "ok"
+                    if attempt > 1:
+                        outcome["action"] = f"opened on attempt {attempt}"
+                    if found.get("origin"):
+                        # loading the health page was a real visit: it is on record
+                        store_recorded = self.store.record_visits(
+                            self.store.get(profile.name), 1, origins=[found["origin"]])
+                        outcome["visits"] = store_recorded.visits
+                    saved = await self._snapshot_if_due(profile, session)
+                    if saved:
+                        outcome["action"] = (f"{outcome['action']}; {saved}"
+                                             if outcome["action"] else saved)
+
+                health, failure = await self._open_checked(
+                    profile, f"maintain:{trigger}", when_open=keep)
             except ProfileInUseError as exc:
                 outcome.update(health="skipped", error=str(exc))
-            except BrowserError as exc:
-                failure = exc         # the browser did not start on the profile, or went away
             if outcome["health"] != "skipped" and (failure is not None or not health["ok"]):
                 # the browser is closed by now, so the directory can be worked on
                 outcome["error"] = _cause(failure) if failure is not None else health["reason"]
@@ -442,6 +453,37 @@ class SessionManager:
         outcome["generation"] = saved.generation
         self._say(_summary(outcome))
         return outcome
+
+    async def _open_checked(self, profile: Profile, reason: str, *, when_open=None):
+        """Open the profile and check it; ``(health, failure)``.
+
+        A start that fails is tried ``open_attempts`` times before it
+        counts, because one bad start is often transient - Chromium
+        quarantines a damaged file and starts again - and recovering a
+        profile that would have started costs it everything since its
+        last snapshot. ``when_open(session, health, attempt)`` runs while
+        a healthy browser is still open (the snapshot is taken there).
+        """
+        attempts = max(1, int(profile.policy.get("open_attempts",
+                                                 DEFAULT_POLICY["open_attempts"])))
+        failure = None
+        for attempt in range(1, attempts + 1):
+            try:
+                async with open_profile(self.store, profile.name, reason=reason,
+                                        headless=self.headless) as (_, session):
+                    health = await check_health(session, self._specs[profile.name])
+                    if health["ok"] and when_open is not None:
+                        await when_open(session, health, attempt)
+                return health, None
+            except ProfileInUseError:
+                raise
+            except BrowserError as exc:
+                failure = exc         # the browser did not start on the profile, or went away
+                logger.warning("%s did not open (try %d of %d): %s", profile.name, attempt,
+                               attempts, _cause(exc) or exc)
+                if attempt < attempts:
+                    await self.sleep(self.open_retry_s)
+        return None, failure
 
     async def _snapshot_if_due(self, profile: Profile, session) -> str:
         """Snapshot per policy: after every N good maintenances, and always
@@ -476,13 +518,13 @@ class SessionManager:
             async with claim_profile(self.store, profile.name, purpose="rebuild"):
                 await wipe(profile)
             action = "rebuilt" + ("" if mode == "recreate" else " (no snapshot to restore)")
-        # one check afterwards says whether that helped
+        # a check afterwards says whether that helped
         try:
-            async with open_profile(self.store, profile.name, reason=f"check after {action}",
-                                    headless=self.headless) as (_, session):
-                again = await check_health(session, spec)
+            again, failed = await self._open_checked(profile, f"check after {action}")
         except BrowserError as exc:
-            again = {"ok": False, "reason": _cause(exc) or str(exc)}
+            again, failed = {"ok": False}, exc
+        if failed is not None:
+            again = {"ok": False, "reason": _cause(failed) or str(failed)}
         if again["ok"]:
             return action
         logger.warning("%s is still unhealthy after it was %s: %s",
