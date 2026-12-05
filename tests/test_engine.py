@@ -4,7 +4,16 @@ import asyncio
 
 import pytest
 
-from fleet.engine import StepResult, StepSpec, WorkflowEngine, WorkflowSpec
+from fleet.engine import (
+    KIND_HUMAN,
+    KIND_PERMANENT,
+    KIND_TRANSIENT,
+    StepResult,
+    StepSpec,
+    WorkflowEngine,
+    WorkflowSpec,
+    failure_kind,
+)
 
 
 class FakeRunStore:
@@ -14,12 +23,13 @@ class FakeRunStore:
         self._runs: dict[int, dict] = {}
         self._next = 1
 
-    async def create_run(self, name: str, ref_id=None, steps: dict | None = None) -> int:
+    async def create_run(self, name: str, ref_id=None, steps: dict | None = None,
+                         status: str = "running", params: dict | None = None) -> int:
         run_id = self._next
         self._next += 1
         self._runs[run_id] = {
             "id": run_id, "name": name, "ref_id": ref_id,
-            "status": "running", "steps": steps or {},
+            "status": status, "steps": steps or {}, "params": params or {},
             "current_step": "", "blocked_reason": "",
         }
         return run_id
@@ -32,10 +42,10 @@ class FakeRunStore:
         self._runs[run_id]["steps"] = steps
 
     async def set_step(self, run_id: int, name: str, status: str,
-                       attempts: int, error: str = "") -> None:
+                       attempts: int, error: str = "", kind: str = "") -> None:
         run = self._runs[run_id]
         run["steps"][name] = {"status": status, "attempts": attempts,
-                              "error": error, "at": 0.0}
+                              "error": error, "kind": kind, "at": 0.0}
         run["current_step"] = name
 
     async def set_status(self, run_id: int, status: str, current_step: str = "",
@@ -349,3 +359,236 @@ def test_a_failed_run_stays_failed_until_resumed_at_its_failed_step():
     assert calls == ["first", "flaky", "flaky", "flaky", "last"]
     run = asyncio.run(engine.store.get_run(run_id))
     assert run["steps"]["first"]["attempts"] == 1 and run["steps"]["flaky"]["attempts"] == 1
+
+
+# --- why a step failed, as the record tells --------------------------------------
+
+
+def test_the_record_says_what_kind_of_failure_a_step_had():
+    calls = {"n": 0}
+
+    async def flaky(ctx):
+        calls["n"] += 1
+        return StepResult.transient("site did not answer")
+
+    async def broken(ctx):
+        return StepResult.permanent("wrong password")
+
+    async def gate(ctx):
+        return StepResult.blocked("a person has to act")
+
+    async def fine(ctx):
+        return StepResult.ok()
+
+    engine = make_engine()
+    run_id = asyncio.run(engine.store.create_run("wf"))
+    spec = WorkflowSpec(name="wf", steps=[
+        StepSpec(name="flaky", action=flaky, max_attempts=2, backoff_s=0),
+        StepSpec(name="broken", action=broken),
+        StepSpec(name="gate", action=gate),
+        StepSpec(name="fine", action=fine),
+    ])
+
+    assert asyncio.run(engine.execute(run_id, spec, {})) == "failed"
+    steps = asyncio.run(engine.store.get_run(run_id))["steps"]
+    assert calls["n"] == 2 and steps["flaky"]["attempts"] == 2
+    assert (steps["flaky"]["status"], steps["flaky"]["kind"]) == ("failed", KIND_TRANSIENT)
+    assert failure_kind(asyncio.run(engine.store.get_run(run_id))) == KIND_TRANSIENT
+
+    # retried at that step: this time it passes, and the next one fails for good
+    spec.steps[0].action = fine
+    assert asyncio.run(engine.execute(run_id, spec, {}, retry_failed=True)) == "failed"
+    steps = asyncio.run(engine.store.get_run(run_id))["steps"]
+    assert (steps["broken"]["status"], steps["broken"]["kind"]) == ("failed", KIND_PERMANENT)
+    assert failure_kind(asyncio.run(engine.store.get_run(run_id))) == KIND_PERMANENT
+
+    spec.steps[1].action = fine
+    assert asyncio.run(engine.execute(run_id, spec, {}, retry_failed=True)) == "blocked"
+    steps = asyncio.run(engine.store.get_run(run_id))["steps"]
+    assert (steps["gate"]["status"], steps["gate"]["kind"]) == ("blocked", KIND_HUMAN)
+    assert failure_kind(asyncio.run(engine.store.get_run(run_id))) == KIND_HUMAN
+
+    spec.steps[2].action = fine
+    assert asyncio.run(engine.execute(run_id, spec, {})) == "completed"
+    assert failure_kind(asyncio.run(engine.store.get_run(run_id))) is None
+
+
+def test_an_older_record_without_a_kind_reads_as_transient():
+    assert failure_kind({"status": "failed", "steps": {
+        "login": {"status": "failed", "attempts": 3, "error": "x"}}}) == KIND_TRANSIENT
+    # failed without any step behind it: not something a retry can be trusted with
+    assert failure_kind({"status": "failed", "steps": {}}) == KIND_PERMANENT
+    assert failure_kind({"status": "running", "steps": {}}) is None
+
+
+# --- a step an execution was cut off in ------------------------------------------
+
+
+def test_a_step_found_running_starts_over_without_spending_an_attempt():
+    calls = []
+
+    async def first(ctx):
+        calls.append("first")
+        return StepResult.ok()
+
+    async def second(ctx):
+        calls.append("second")
+        return StepResult.ok()
+
+    # a run whose second step was still running when the execution died,
+    # on its third attempt
+    engine = make_engine()
+    run_id = asyncio.run(engine.store.create_run("wf", steps={
+        "first": {"status": "success", "attempts": 1, "error": "", "kind": "", "at": 0.0},
+        "second": {"status": "running", "attempts": 3, "error": "", "kind": "", "at": 0.0},
+    }))
+    spec = WorkflowSpec(name="wf", steps=[
+        StepSpec(name="first", action=first), StepSpec(name="second", action=second)])
+
+    status = asyncio.run(engine.execute(run_id, spec, {}))
+
+    assert status == "completed"
+    assert calls == ["second"]
+    assert asyncio.run(engine.store.get_run(run_id))["steps"]["second"]["attempts"] == 1
+
+
+def test_a_queued_run_becomes_running_when_it_is_executed():
+    async def fine(ctx):
+        return StepResult.ok()
+
+    engine = make_engine()
+    run_id = asyncio.run(engine.store.create_run("wf", status="queued"))
+    assert asyncio.run(engine.execute(run_id, WorkflowSpec(
+        name="wf", steps=[StepSpec(name="a", action=fine)]), {})) == "completed"
+    assert asyncio.run(engine.store.get_run(run_id))["status"] == "completed"
+
+
+# --- checkpoints: the record claims only state that is saved ---------------------
+
+
+def test_a_state_changing_step_is_recorded_only_once_its_state_is_saved():
+    saved, calls = [], []
+
+    async def login(ctx):
+        calls.append("login")
+        return StepResult.ok()
+
+    engine = make_engine()
+    run_id = asyncio.run(engine.store.create_run("wf"))
+    spec = WorkflowSpec(name="wf", steps=[
+        StepSpec(name="login", action=login, checkpoint=True, backoff_s=0)])
+
+    async def scenario():
+        attempts = 0
+
+        async def checkpoint(step):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("disk full")
+            saved.append(step)
+
+        status = await engine.execute(run_id, spec, {"checkpoint": checkpoint})
+        return status, await engine.store.get_run(run_id)
+
+    status, run = asyncio.run(scenario())
+
+    assert status == "completed"
+    # the first time the step worked but its state was not saved: not a
+    # success yet, and the step is done again rather than trusted
+    assert calls == ["login", "login"] and saved == ["login"]
+    assert run["steps"]["login"]["attempts"] == 2
+    assert run["steps"]["login"]["error"] == ""            # the second time was a clean success
+
+
+def test_without_a_checkpoint_hook_the_step_is_recorded_as_before():
+    async def login(ctx):
+        return StepResult.ok()
+
+    engine = make_engine()
+    run_id = asyncio.run(engine.store.create_run("wf"))
+    spec = WorkflowSpec(name="wf", steps=[StepSpec(name="login", action=login, checkpoint=True)])
+    assert asyncio.run(engine.execute(run_id, spec, {})) == "completed"
+    assert asyncio.run(engine.store.get_run(run_id))["steps"]["login"]["attempts"] == 1
+
+
+def _three_step_run():
+    calls = []
+
+    def make(name):
+        async def step(ctx):
+            calls.append(name)
+            return StepResult.ok()
+        return step
+
+    spec = WorkflowSpec(name="wf", steps=[
+        StepSpec(name="visit", action=None),
+        StepSpec(name="login", action=None, checkpoint=True),
+        StepSpec(name="validate", action=None),
+        StepSpec(name="post", action=None, checkpoint=True),
+    ])
+    for step in spec.steps:
+        step.action = make(step.name)
+    return spec, calls
+
+
+def test_a_resumed_run_is_put_back_into_the_newest_saved_state():
+    spec, calls = _three_step_run()
+    engine = make_engine()
+    # visit, login, validate and post all recorded; the run stopped after
+    run_id = asyncio.run(engine.store.create_run("wf", steps={
+        "visit": {"status": "success", "attempts": 1, "error": "", "kind": "", "at": 0.0},
+        "login": {"status": "success", "attempts": 1, "error": "", "kind": "", "at": 0.0},
+        "validate": {"status": "success", "attempts": 1, "error": "", "kind": "", "at": 0.0},
+        "post": {"status": "success", "attempts": 1, "error": "", "kind": "", "at": 0.0},
+    }))
+    asked = []
+
+    async def restore(kept):
+        asked.append(list(kept))
+        return "login"             # the newest state that could be put back
+
+    status = asyncio.run(engine.execute(run_id, spec, {"restore": restore}))
+
+    assert status == "completed"
+    # asked for the state-changing steps that are on record, in order
+    assert asked == [["login", "post"]]
+    # what was recorded after the state the browser is back in is done again
+    assert calls == ["validate", "post"]
+    steps = asyncio.run(engine.store.get_run(run_id))["steps"]
+    assert all(step["status"] == "success" for step in steps.values())
+
+
+def test_when_nothing_can_be_put_back_the_first_state_change_is_done_again():
+    spec, calls = _three_step_run()
+    engine = make_engine()
+    run_id = asyncio.run(engine.store.create_run("wf", steps={
+        "visit": {"status": "success", "attempts": 1, "error": "", "kind": "", "at": 0.0},
+        "login": {"status": "success", "attempts": 1, "error": "", "kind": "", "at": 0.0},
+        "validate": {"status": "success", "attempts": 1, "error": "", "kind": "", "at": 0.0},
+        "post": {"status": "success", "attempts": 1, "error": "", "kind": "", "at": 0.0},
+    }))
+
+    async def nothing(kept):
+        return None
+
+    status = asyncio.run(engine.execute(run_id, spec, {"restore": nothing}))
+
+    assert status == "completed"
+    assert calls == ["login", "validate", "post"]      # the visit is kept: it changes nothing
+
+
+def test_nothing_is_restored_while_no_state_has_been_changed():
+    spec, calls = _three_step_run()
+    engine = make_engine()
+    run_id = asyncio.run(engine.store.create_run("wf"))
+    asked = []
+
+    async def restore(kept):
+        asked.append(list(kept))
+        return None
+
+    assert asyncio.run(engine.execute(run_id, spec, {"restore": restore})) == "completed"
+    # a run that starts from nothing has no saved state to go back to
+    assert asked == []
+    assert calls == ["visit", "login", "validate", "post"]

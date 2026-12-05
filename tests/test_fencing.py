@@ -81,12 +81,13 @@ def test_pool_discards_completion_after_lease_theft(store):
         )
         pool_task = asyncio.create_task(pool.run_forever())
         await asyncio.sleep(steal_at["t"])  # mid-run: thief takes the job
-        store._conn.execute(
-            "UPDATE jobs SET worker_id = 'thief', fence = 'thief-fence', "
-            "lease_expires_at = ? WHERE id = 1",
-            (time.time() + 60,),
-        )
-        store._conn.commit()
+        with store._lock:      # the connection is shared with worker threads
+            store._conn.execute(
+                "UPDATE jobs SET worker_id = 'thief', fence = 'thief-fence', "
+                "lease_expires_at = ? WHERE id = 1",
+                (time.time() + 60,),
+            )
+            store._conn.commit()
         await asyncio.sleep(1.2)  # handler finishes; renewal fails; discard
         await pool.request_stop()
         await pool_task
@@ -112,17 +113,114 @@ def test_new_owner_can_claim_after_lease_expiry(store):
         )
         pool_task = asyncio.create_task(pool.run_forever())
         await asyncio.sleep(0.5)
-        # steal mid-run (simulating a lease takeover by another worker)
-        store._conn.execute(
-            "UPDATE jobs SET worker_id = 'thief', fence = 'thief-fence', "
-            "lease_expires_at = ? WHERE id = 1",
-            (time.time() - 1,),  # expired lease under 'thief'
-        )
-        store._conn.commit()
+        # steal mid-run (simulating a lease takeover by another worker);
+        # the store's lock: a concurrent renew must not commit this transaction
+        with store._lock:
+            store._conn.execute(
+                "UPDATE jobs SET worker_id = 'thief', fence = 'thief-fence', "
+                "lease_expires_at = ? WHERE id = 1",
+                (time.time() - 1,),  # expired lease under 'thief'
+            )
+            store._conn.commit()
         await pool.request_stop()
         await pool_task
 
     asyncio.run(run())
-    # after the pool stops, the expired-lease job is reaped back to queued
+    # the lease is expired and nobody holds the job any more. Whether the
+    # pool's own reaper managed to requeue it before stopping is a race
+    # between its tick and the stop - both orders are correct - so the
+    # invariant is: one reap pass over a stopped pool leaves it queued
+    store.reap_expired()
+    assert store.reap_expired() == 0          # nothing left to reap
+    assert store.counts()["queued"] == 1
+
+
+def test_a_renew_that_keeps_failing_gives_the_attempt_up(store):
+    """A worker that cannot confirm its lease for a whole lease period
+    stops the attempt - it may no longer be the job's owner."""
+    import asyncio as aio
+
+    started = aio.Event()
+    released = aio.Event()
+
+    async def slow(payload):
+        started.set()
+        for _ in range(600):
+            await aio.sleep(0.05)
+            if released.is_set():
+                return {"stopped": True}
+    store.enqueue(JobSpec(kind="slow", payload={}, timeout_s=30, max_attempts=1))
+
+    async def run():
+        pool = WorkerPool(
+            store, handlers={"slow": slow}, concurrency=1,
+            lease_s=0.2, heartbeat_interval_s=0.05, reap_interval_s=30,
+        )
+        pool_task = aio.create_task(pool.run_forever())
+        await aio.wait_for(started.wait(), 5)
+        # the fence changes under it: from now on no renew can be confirmed
+        store._conn.execute("UPDATE jobs SET fence = 'someone-else'")
+        store._conn.commit()
+        # the attempt is given up within a lease period (long before its
+        # 30s timeout), and the worker is back polling, still alive
+        await aio.sleep(0.6)
+        assert not pool_task.done()                      # the pool survived the loss
+        assert store.get_job(1)["fence"] == "someone-else"   # it recorded nothing
+        await pool.request_stop(drain_timeout_s=1)
+        await aio.wait_for(pool_task, 5)
+        released.set()
+
+    aio.run(run())
+    # nothing was recorded by the worker that lost the job; the reaper can
+    # hand it to a new owner
+    job = store.get_job(1)
+    assert job["status"] == "running" and job["fence"] == "someone-else"
     assert store.reap_expired() == 1
     assert store.counts()["queued"] == 1
+
+
+def test_a_store_blip_during_a_renew_does_not_kill_the_attempt(store):
+    """One failed renew (a store hiccup) is not a lost lease: the attempt
+    keeps running while confirmation still arrives inside the period."""
+    import asyncio as aio
+
+    started = aio.Event()
+    done = aio.Event()
+    calls = {"n": 0}
+    real_renew = store.renew_lease
+
+    def flaky_renew(job_id, fence, lease_s):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("store blip")
+        return real_renew(job_id, fence, lease_s)
+
+    async def handler(payload):
+        started.set()
+        for _ in range(200):
+            await aio.sleep(0.05)
+            if done.is_set():
+                return {"ok": True}
+    store.enqueue(JobSpec(kind="h", payload={}, timeout_s=30, max_attempts=1))
+    store.renew_lease = flaky_renew
+
+    async def run():
+        pool = WorkerPool(
+            store, handlers={"h": handler}, concurrency=1,
+            lease_s=1.0, heartbeat_interval_s=0.05, reap_interval_s=30,
+        )
+        pool_task = aio.create_task(pool.run_forever())
+        await aio.wait_for(started.wait(), 5)
+        await aio.sleep(0.5)                   # several renew ticks, one of them broken
+        done.set()
+        # the attempt survives the blip and completes normally
+        for _ in range(40):
+            if store.get_job(1)["status"] == "done":
+                break
+            await aio.sleep(0.1)
+        assert store.get_job(1)["status"] == "done"   # the blip never stopped it
+        assert not pool_task.done()                   # the pool is still serving
+        await pool.request_stop(drain_timeout_s=2)
+        await aio.wait_for(pool_task, 5)
+
+    aio.run(run())

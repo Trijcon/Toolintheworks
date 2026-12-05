@@ -24,6 +24,7 @@ run the handler registered for the job's kind, and record the outcome.
 
 import asyncio
 import logging
+import time
 import uuid
 
 from .jobs import retry_delay_s
@@ -71,6 +72,7 @@ class WorkerPool:
         self.worker_id = uuid.uuid4().hex[:12]
         self._semaphores: dict[str, asyncio.Semaphore] = {}
         self._forever = False
+        self._inflight: set[asyncio.Task] = set()
 
     def _semaphore_for(self, kind: str) -> asyncio.Semaphore | None:
         limit = None
@@ -104,9 +106,28 @@ class WorkerPool:
         self._forever = True
         await self._run()
 
-    async def request_stop(self) -> None:
-        """Finish in-flight attempts, then stop the workers."""
+    async def request_stop(self, *, drain_timeout_s: float | None = None) -> None:
+        """Finish in-flight attempts, then stop the workers.
+
+        With ``drain_timeout_s``, an attempt still running after that long
+        is cancelled: the job is abandoned with its lease, so a reaper (or
+        another worker) picks it up instead of the shutdown waiting out a
+        long timeout. Without it the shutdown waits as long as the longest
+        attempt can run.
+        """
         self.stop_event.set()
+        if drain_timeout_s is None:
+            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(drain_timeout_s, 0.0)
+        for task in self._inflight:
+            wait = deadline - loop.time()
+            if wait <= 0:
+                task.cancel()
+            elif not task.done():
+                await asyncio.wait({task}, timeout=wait)
+                if not task.done():
+                    task.cancel()
 
     async def _run(self) -> dict[str, int]:
         tasks = [
@@ -188,6 +209,8 @@ class WorkerPool:
         attempt = asyncio.create_task(self._attempt(job, handler))
         lease_lost = asyncio.Event()
         renew_task = asyncio.create_task(self._renew_loop(job, attempt, lease_lost))
+        self._inflight.add(attempt)
+        attempt.add_done_callback(self._inflight.discard)
         try:
             await attempt
         except asyncio.CancelledError:
@@ -204,16 +227,40 @@ class WorkerPool:
             renew_task.cancel()
 
     async def _renew_loop(self, job, attempt: asyncio.Task, lease_lost: asyncio.Event):
-        """Renew the lease while the job runs; on loss, cancel the attempt."""
-        while True:
-            await asyncio.sleep(self.heartbeat_interval_s)
-            renewed = await self._st(
-                self.store.renew_lease, job.id, job.fence, self.lease_s
-            )
-            if not renewed:
-                lease_lost.set()
-                attempt.cancel()
-                return
+        """Keep the lease while the job runs; give the attempt up when it
+        is lost.
+
+        A renew that errors (a store blip) is retried: the lease is only
+        gone for good once no renew has been CONFIRMED for a whole lease
+        period - by then another worker may lawfully hold the job, so the
+        attempt is cancelled and nothing is recorded. A renew loop that
+        dies without this would leave the job running unowned until its
+        timeout, which is why an unexpected death is caught here too.
+        """
+        confirmed = time.monotonic()
+        try:
+            while True:
+                await asyncio.sleep(self.heartbeat_interval_s)
+                try:
+                    if await self._st(self.store.renew_lease, job.id, job.fence, self.lease_s):
+                        confirmed = time.monotonic()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Job %d (%s): lease renew failed (%s); the store will be "
+                                   "retried", job.id, job.kind, exc)
+                if time.monotonic() - confirmed > self.lease_s:
+                    lease_lost.set()
+                    attempt.cancel()
+                    return
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            # the loop itself broke: stop holding a lease nobody confirms
+            logger.exception("Job %d (%s): lease renew loop broke; giving the attempt up",
+                             job.id, job.kind)
+            lease_lost.set()
+            attempt.cancel()
 
     async def _attempt(self, job, handler):
         try:
