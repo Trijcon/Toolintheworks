@@ -8,6 +8,7 @@ Usage:
                                          run a distributed worker (long-running)
     python -m fleet worker --db fleet.db --handlers roblox.jobs:HANDLERS
                                          local worker against SQLite
+    python -m fleet service --config service.toml   # the workflow service
     python -m fleet sessions create tester
     python -m fleet sessions open tester --url http://127.0.0.1:8000/
                                          persistent browser profiles
@@ -158,12 +159,26 @@ def main(argv: list[str] | None = None) -> int:
 
     add_sessions_parser(subparsers)
 
+    service_parser = subparsers.add_parser(
+        "service", help="The workflow service: schedules + the recovery supervisor.")
+    service_parser.add_argument("--config", default="service.toml")
+    service_parser.add_argument("--init", action="store_true",
+                                help="Write the starter configuration and exit.")
+    service_parser.add_argument("--once", action="store_true",
+                                help="One supervisor pass, then exit.")
+
     args = parser.parse_args(argv)
 
     if args.command == "worker":
         return _worker(args)
     if args.command == "sessions":
         return handle_sessions(args)
+    if args.command == "service":
+        from .service import main as service_main
+
+        return service_main(["--config", args.config,
+                             *(["--init"] if args.init else []),
+                             *(["--once"] if args.once else [])])
 
     try:
         store = _open_store(args)

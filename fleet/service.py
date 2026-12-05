@@ -45,6 +45,7 @@ STARTER_CONFIG = """# The workflow service: scheduler + recovery supervisor (+ s
 
 [storage]
 db = "app.db"                  # runs, schedules, events (SQLite, WAL)
+profiles = "profiles"          # the acceptance runner's browser profiles
 
 # How the recovery supervisor behaves.
 [supervisor]
@@ -54,6 +55,7 @@ lease_s = 120.0                # a run's claim is stale after this long
 max_resumes = 8                # automatic resumes before a run is left for a person
 backoff_base_s = 5.0           # first retry delay (doubles each time)...
 backoff_cap_s = 300.0          # ...capped here
+heartbeat_interval_s = 15.0    # how often a run's claim is renewed
 health_interval_s = 60.0       # one health line and health.json per tick
 
 # Browser profile maintenance (the session manager). Off by default.
@@ -79,12 +81,14 @@ base_url = "http://127.0.0.1:8000"
 @dataclass
 class ServiceConfig:
     db: str = "app.db"
+    profiles: str = "profiles"        # the acceptance runner's profile root
     poll_interval_s: float = 2.0
     concurrency: int = 2
     lease_s: float = 120.0
     max_resumes: int = 8
     backoff_base_s: float = 5.0
     backoff_cap_s: float = 300.0
+    heartbeat_interval_s: float = 15.0
     health_interval_s: float = 60.0
     sessions_manage: bool = False
     sessions_config: str | None = None
@@ -103,13 +107,15 @@ class ServiceConfig:
             raise ValueError(f"Unknown section(s) in {path}: {', '.join(unknown)}.")
         cfg = cls()
         storage = data.get("storage") or {}
-        extra = sorted(set(storage) - {"db"})
+        extra = sorted(set(storage) - {"db", "profiles"})
         if extra:
             raise ValueError(f"Unknown [storage] setting(s): {', '.join(extra)}.")
         cfg.db = storage.get("db", cfg.db)
+        cfg.profiles = storage.get("profiles", cfg.profiles)
         sup = data.get("supervisor") or {}
         known = {"poll_interval_s", "concurrency", "lease_s", "max_resumes",
-                 "backoff_base_s", "backoff_cap_s", "health_interval_s"}
+                 "backoff_base_s", "backoff_cap_s", "heartbeat_interval_s",
+                 "health_interval_s"}
         unknown = sorted(set(sup) - known)
         if unknown:
             raise ValueError(f"Unknown [supervisor] setting(s): {', '.join(unknown)}.")
@@ -153,6 +159,13 @@ def acceptance_runner(service: "WorkflowService", profiles_root):
         if name != "acceptance":
             raise ValueError(f"no runner for workflow {name!r}")
         with ProfileStore(profiles_root) as profiles:
+            if params.get("profile"):
+                from browser.exceptions import UnknownProfileError
+
+                try:                       # autonomous provisioning: a schedule
+                    profiles.get(params["profile"])   # may name a profile the
+                except UnknownProfileError:       # store has never seen
+                    profiles.create(params["profile"])
             measured = await run_account_workflow(
                 profiles, run_store=service.runs, base_url=params["base_url"],
                 username=params["username"], password=params["password"],
@@ -191,6 +204,7 @@ class WorkflowService:
             max_resumes=config.max_resumes,
             backoff_base_s=config.backoff_base_s,
             backoff_cap_s=config.backoff_cap_s,
+            heartbeat_interval_s=config.heartbeat_interval_s,
             executor_id=f"service-{os.getpid()}",
             say=self.say,
             now=now,
@@ -335,6 +349,8 @@ def main(argv: list[str] | None = None) -> int:
 
     service = WorkflowService(config, session_manager=session_manager,
                               say=lambda line: print(line, flush=True))
+    # the shipped runner: `acceptance` schedules run the local account flow
+    service.workflows["acceptance"] = acceptance_runner(service, config.profiles)
 
     def _stop(signum, frame):
         service.stop()
