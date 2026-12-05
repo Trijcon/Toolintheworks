@@ -1,12 +1,15 @@
-"""`python -m fleet sessions`: persistent browser profiles from the command line.
+"""`python -m fleet sessions`: persistent browser profiles and the session manager.
 
     python -m fleet sessions create tester
     python -m fleet sessions open tester --url http://127.0.0.1:8000/
     python -m fleet sessions open tester --url http://127.0.0.1:8000/ --age 30d
     python -m fleet sessions snapshot tester --out states/tester.json
     python -m fleet sessions restore copy --state states/tester.json --age 30d
-    python -m fleet sessions list / show tester / delete tester
-    python -m fleet sessions demo        # the whole lifecycle on a local test site
+    python -m fleet sessions list / show tester / metrics / delete tester
+    python -m fleet sessions demo           # the whole lifecycle on a local test site
+    python -m fleet sessions experiment     # four clocks at 1, 7, 30, 90 and 365 days
+    python -m fleet sessions manage --init                    # writes sessions.toml
+    python -m fleet sessions manage --config sessions.toml    # keeps profiles healthy
 
 Profiles live under ``profiles/`` (``--root`` elsewhere, or the
 TOOLINTHEWORKS_PROFILES variable). The directory holds real sessions -
@@ -14,9 +17,9 @@ cookies are credentials - and is gitignored.
 
 Browsers open headless (``--headed`` shows the window), so this works on
 a server without a display. ``--age`` / ``--now`` simulate time for the
-scripts inside a page and are limited to test environments: local
-addresses, or ``--authorized`` for an environment whose owners permit
-it. Nothing is ever added to a profile between opens.
+scripts inside a page. They need a test profile (``create --test``) and
+a local address, or ``--authorized`` for an environment whose owners
+permit it. Nothing is ever added to a profile between its real opens.
 """
 
 import argparse
@@ -27,20 +30,27 @@ import sys
 import tempfile
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from browser.clock import PageClock, format_duration, parse_duration, parse_moment
 from browser.exceptions import BrowserError
 from browser.profiles import (
+    LIVE,
+    TEST,
     ProfileStore,
     default_root,
     format_pairs,
+    format_policy,
     open_profile,
+    proxy_option,
     restore,
     snapshot,
     visit,
 )
-from fleet.proxies import ProxyPool, as_playwright
 from logger import redact_url, setup_console_logging
+
+DEFAULT_CONFIG = "sessions.toml"
+DEFAULT_AGES = "1,7,30,90,365"
 
 
 def add_sessions_parser(subparsers) -> None:
@@ -50,7 +60,7 @@ def add_sessions_parser(subparsers) -> None:
     ``sessions open tester --url ... --age 30d --root /tmp/p``.
     """
     parser = subparsers.add_parser(
-        "sessions", help="Persistent browser profiles: the session lifecycle."
+        "sessions", help="Persistent browser profiles and the session manager."
     )
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
@@ -75,6 +85,11 @@ def add_sessions_parser(subparsers) -> None:
         help="Proxy URL (scheme://user:pass@host:port). It is stored with the profile: "
              "keep the profile directory private.",
     )
+    create.add_argument(
+        "--test", action="store_true",
+        help="A test profile: the only kind that may have a simulated page clock, "
+             "and the kind live workflows refuse.",
+    )
 
     actions.add_parser("list", parents=[common], help="List profiles.")
 
@@ -90,11 +105,13 @@ def add_sessions_parser(subparsers) -> None:
     )
     open_p.add_argument(
         "--age", default=None,
-        help="Simulated time since the session began (e.g. 30d), for scripts in the page.",
+        help="Simulated time since the session began (e.g. 30d), for scripts in the page. "
+             "Needs a test profile.",
     )
     open_p.add_argument(
         "--now", default=None,
-        help="Simulated start of the page's clock, ISO 8601 (e.g. 2026-06-01T12:00:00).",
+        help="Simulated start of the page's clock, ISO 8601 (e.g. 2026-06-01T12:00:00). "
+             "Needs a test profile.",
     )
     open_p.add_argument(
         "--authorized", action="store_true",
@@ -108,7 +125,10 @@ def add_sessions_parser(subparsers) -> None:
         help="Save the profile's cookies and local storage to a file.",
     )
     snapshot_p.add_argument("name")
-    snapshot_p.add_argument("--out", required=True, help="State file to write.")
+    snapshot_p.add_argument(
+        "--out", default=None,
+        help="State file to write (default: the store's own snapshots/<name>/ directory).",
+    )
 
     restore_p = actions.add_parser(
         "restore", parents=[common], help="Empty the profile and load a state file into it."
@@ -127,6 +147,12 @@ def add_sessions_parser(subparsers) -> None:
     delete.add_argument("name")
     delete.add_argument("--yes", action="store_true", help="Do not ask for confirmation.")
 
+    metrics_p = actions.add_parser(
+        "metrics", parents=[common],
+        help="What has happened to every profile: maintenance runs, durations, recoveries.",
+    )
+    metrics_p.add_argument("--json", action="store_true", help="Print the numbers as JSON.")
+
     demo = actions.add_parser(
         "demo", parents=[common],
         help="Run the whole lifecycle on a local test site (nothing leaves this "
@@ -137,18 +163,38 @@ def add_sessions_parser(subparsers) -> None:
         help="Keep the demo profiles under --root (they must not exist yet).",
     )
 
+    experiment = actions.add_parser(
+        "experiment", parents=[common],
+        help="Measure one session at several ages: page clock, real time, cookies and "
+             "the server's view (isolated: bundled local site, test profiles, a "
+             "temporary profile directory).",
+    )
+    experiment.add_argument(
+        "--ages", default=DEFAULT_AGES, help=f"Ages in days, comma-separated (default {DEFAULT_AGES})."
+    )
+    experiment.add_argument("--out", default=None, help="Also write the results to this JSON file.")
+    experiment.add_argument("--json", action="store_true", help="Print the results as JSON only.")
 
-def _reason(exc: Exception) -> str:
-    """The error and, on the same line, what the browser reported underneath
-    (``Navigation failed`` alone does not say why)."""
-    cause = exc.__cause__
-    first_line = str(cause).strip().splitlines()[0][:200] if cause is not None else ""
-    return f"{exc} ({first_line})" if first_line else str(exc)
+    manage = actions.add_parser(
+        "manage", parents=[common],
+        help="Run the session manager: create, maintain, restore and retire the profiles "
+             "a configuration lists, on their schedule, until stopped.",
+    )
+    manage.add_argument("--config", default=DEFAULT_CONFIG,
+                        help=f"Configuration file (default: {DEFAULT_CONFIG}).")
+    manage.add_argument("--init", action="store_true",
+                        help=f"Write the commented starter configuration to --config and stop.")
+    manage.add_argument("--once", action="store_true",
+                        help="Run one round now and stop (for an outside scheduler).")
 
 
 def handle_sessions(args) -> int:
     if args.action == "demo":
         return _demo(args)
+    if args.action == "experiment":
+        return _attempt(args.action, lambda: _experiment(args))
+    if args.action == "manage":
+        return _attempt(args.action, lambda: _manage(args))
     setup_console_logging()
     with ProfileStore(args.root) as store:
         return _run(_HANDLERS[args.action], store, args)
@@ -160,6 +206,22 @@ def _run(handler, store, args) -> int:
     except (BrowserError, ValueError) as exc:
         print(f"sessions {args.action}: {_reason(exc)}", file=sys.stderr)
         return 1
+
+
+def _attempt(action: str, work) -> int:
+    try:
+        return work()
+    except (BrowserError, ValueError) as exc:
+        print(f"sessions {action}: {_reason(exc)}", file=sys.stderr)
+        return 1
+
+
+def _reason(exc: Exception) -> str:
+    """The error and, on the same line, what the browser reported underneath
+    (``Navigation failed`` alone does not say why)."""
+    cause = exc.__cause__
+    first_line = str(cause).strip().splitlines()[0][:200] if cause is not None else ""
+    return f"{exc} ({first_line})" if first_line else str(exc)
 
 
 # --- profiles --------------------------------------------------------------------
@@ -187,11 +249,10 @@ def _create(store, args) -> int:
     if args.viewport:
         options["viewport"] = _viewport(args.viewport)
     if args.proxy:
-        # a pool of one: its parser and Playwright conversion are the project's
-        options["proxy"] = as_playwright(ProxyPool([args.proxy]).acquire())
+        options["proxy"] = proxy_option(args.proxy)
     profile = store.create(args.name, renew_after_s=_renew_after(args.renew_after),
-                           launch_options=options)
-    print(f"[sessions] created {profile.name}: {profile.path}")
+                           launch_options=options, kind=TEST if args.test else LIVE)
+    print(f"[sessions] created {profile.name} ({profile.kind}): {profile.path}")
     return 0
 
 
@@ -203,28 +264,76 @@ def _list(store, args) -> int:
     print(f"Profiles in {store.root}:")
     for profile in profiles:
         last = _ago(profile.last_opened_at) if profile.last_opened_at else "never"
-        print(f"  {profile.name:<16} age {format_duration(profile.age()):<10} "
-              f"opens {profile.opens:<4} visits {profile.visits:<4} last opened {last}")
+        print(f"  {profile.name:<16} {profile.kind:<5} {profile.status:<10} g{profile.generation}  "
+              f"age {format_duration(profile.age()):<10} opens {profile.opens:<4} "
+              f"visits {profile.visits:<4} last opened {last}")
     return 0
 
 
 def _show(store, args) -> int:
     profile = store.get(args.name)
     print(profile.name)
+    print(f"  kind            {profile.kind}")
+    print(f"  status          {profile.status}, generation {profile.generation}")
     print(f"  session began   {_when(profile.created_at)} ({format_duration(profile.age())} ago)")
     print(f"  opened          {profile.opens} time(s), {profile.visits} visit(s), "
           f"last {_ago(profile.last_opened_at) if profile.last_opened_at else 'never'}")
-    print(f"  policy          {_policy_line(profile)}")
+    print(f"  policy          {format_policy(profile.policy)}")
+    if profile.last_maintenance_at:
+        print(f"  maintenance     {profile.maintenances} ok, {profile.failures} unhealthy "
+              f"(this generation), last {_ago(profile.last_maintenance_at)}")
+    if profile.restores:
+        print(f"  restores        {profile.restores} (this generation)")
+    print(f"  renewal         {_policy_line(profile)}")
     if profile.origins:
         print(f"  origins         {', '.join(profile.origins)}")
     if profile.launch_options:
         print(f"  launch options  {_options_text(profile.launch_options)}")
+    saved = store.snapshots(profile.name)
+    if saved:
+        print("  snapshots       " + "; ".join(
+            f"{snap['kind']} {Path(snap['path']).name} ({_ago(snap['captured_at'])})"
+            for snap in saved))
     print(f"  directory       {profile.path}")
     print("  history")
     for event in store.events(profile.name):
         detail = f" ({event['detail']})" if event["detail"] else ""
         print(f"    {_when(event['at'])}  {event['kind']}{detail}")
     return 0
+
+
+def _metrics(store, args) -> int:
+    data = store.metrics()
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    if not data["profiles"]:
+        print("no profiles")
+        return 0
+    header = (f"  {'profile':<16} {'status':<12} {'age':<10} {'runs':>5} {'ok':>4} {'unhlth':>7} "
+              f"{'skipped':>8} {'restored':>9} {'rebuilt':>8} {'retired':>8} {'snaps':>6} "
+              f"{'mean ms':>9} {'since last':<11}")
+    print(f"Metrics for {store.root}:")
+    print(header)
+    for name, item in data["profiles"].items():
+        state = f"{item['status']}/g{item['generation']}"
+        since = (_ago(time.time() - item["since_last_maintenance_s"])
+                 if item["since_last_maintenance_s"] is not None else "never")
+        mean = item["duration_ms"]["mean"]
+        print(f"  {name:<16} {state:<12} {_age_text(item['age_s']):<10} {item['runs']:>5} "
+              f"{item['ok']:>4} {item['unhealthy']:>7} {item['skipped']:>8} "
+              f"{item['restored']:>9} {item['rebuilt']:>8} {item['retired']:>8} "
+              f"{item['snapshots']:>6} {mean if mean is not None else '-':>9} {since:<11}")
+    totals = data["totals"]
+    print(f"  {'total':<16} {totals['profiles']} profile(s){'':<2} {'':<10} {totals['runs']:>5} "
+          f"{totals['ok']:>4} {totals['unhealthy']:>7} {totals['skipped']:>8} "
+          f"{totals['restored']:>9} {totals['rebuilt']:>8} {totals['retired']:>8} "
+          f"{totals['snapshots']:>6}")
+    return 0
+
+
+def _age_text(seconds) -> str:
+    return format_duration(timedelta(seconds=seconds)) if seconds is not None else "-"
 
 
 def _delete(store, args) -> int:
@@ -313,8 +422,15 @@ def _print_visit(tag: str, result: dict) -> None:
         print(f"{tag}:   page says: {format_pairs(report)}")
     elif report is not None:
         print(f"{tag}:   page says: {json.dumps(report)}")
+    if result["cookies"]:
+        print(f"{tag}:   cookies: " + ", ".join(
+            f"{cookie['name']} ({_left(cookie['expires_in_s'])})" for cookie in result["cookies"]))
     for error in result["errors"]:
         print(f"{tag}:   page error: {error}")
+
+
+def _left(seconds) -> str:
+    return f"{format_duration(timedelta(seconds=seconds))} left" if seconds is not None else "session cookie"
 
 
 def _snapshot(store, args) -> int:
@@ -338,6 +454,9 @@ def _restore(store, args) -> int:
     return 0
 
 
+# --- the demo and the experiment --------------------------------------------------
+
+
 def _demo(args) -> int:
     from browser.testsite import lifecycle_demo
 
@@ -357,6 +476,75 @@ def _demo(args) -> int:
     # a fresh directory every time: the demo leaves nothing behind
     with tempfile.TemporaryDirectory(prefix="toolintheworks-demo-") as tmp:
         return run(tmp)
+
+
+def _experiment(args) -> int:
+    from browser.experiment import format_experiment, run_age_experiment
+
+    ages = _ages(args.ages)
+
+    def run(root) -> int:
+        with ProfileStore(root) as store:
+            results = asyncio.run(run_age_experiment(store, ages=ages, headless=args.headed))
+        if args.json:
+            print(json.dumps(results, indent=2))
+        else:
+            print(format_experiment(results))
+        if args.out:
+            Path(args.out).write_text(json.dumps(results, indent=2), encoding="utf-8")
+            print(f"[sessions] results written to {args.out}", file=sys.stderr)
+        return 0
+
+    if args.root:
+        return _attempt("experiment", lambda: run(args.root))
+    # isolated by default: a temporary profile directory, the bundled local site
+    with tempfile.TemporaryDirectory(prefix="toolintheworks-experiment-") as tmp:
+        return _attempt("experiment", lambda: run(tmp))
+
+
+def _ages(text: str) -> tuple:
+    ages = []
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if not part.isdigit():
+            raise ValueError(f"Ages are whole numbers of days; got {part!r}.")
+        ages.append(int(part))
+    if not ages:
+        raise ValueError("Give at least one age in days, e.g. --ages 1,7,30.")
+    return tuple(ages)
+
+
+# --- the session manager ----------------------------------------------------------
+
+
+def _manage(args) -> int:
+    from browser.session_manager import SessionManager, load_config, write_starter_config
+
+    if args.init:
+        try:
+            written = write_starter_config(args.config)
+        except ValueError as exc:
+            print(f"sessions manage: {exc}", file=sys.stderr)
+            return 1
+        print(f"[sessions] wrote {written}. Edit it (the profiles to keep, their rules), "
+              f"then run:\n  python -m fleet sessions manage --config {args.config}")
+        return 0
+
+    config = load_config(args.config)
+    setup_console_logging()
+    with ProfileStore(args.root or config.root) as store:
+        manager = SessionManager(store, config, headless=args.headed, say=lambda line: print(line, flush=True))
+        if args.once:
+            asyncio.run(manager.run_once(trigger="once"))
+            return 0
+        try:
+            asyncio.run(manager.run_forever())
+        except KeyboardInterrupt:
+            print("\n[sessions] manager stopped. Profiles are as their last finished "
+                  "maintenance left them; start it again and it continues from there.")
+    return 0
 
 
 def _ago(when: float | None) -> str:
@@ -379,4 +567,5 @@ _HANDLERS = {
     "snapshot": _snapshot,
     "restore": _restore,
     "delete": _delete,
+    "metrics": _metrics,
 }

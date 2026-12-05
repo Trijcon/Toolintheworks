@@ -117,7 +117,7 @@ def test_open_visits_records_and_closes(fake_playwright, root, capsys):
 
 def test_open_with_an_age_installs_the_clock_and_reads_the_policy_at_that_moment(
         fake_playwright, root, capsys):
-    run("create", "tester", "--root", root)
+    run("create", "tester", "--test", "--root", root)
     capsys.readouterr()
 
     assert run("open", "tester", "--url", LOCAL, "--age", "30d", "--root", root) == 0
@@ -146,7 +146,7 @@ def test_simulated_time_is_refused_for_other_sites_before_any_launch(
 
 
 def test_an_authorized_site_may_be_opened_with_a_clock(fake_playwright, root):
-    run("create", "tester", "--root", root)
+    run("create", "tester", "--test", "--root", root)
 
     assert run("open", "tester", "--url", "https://staging.example.com/",
                "--now", "2026-06-01T12:00:00", "--authorized", "--root", root) == 0
@@ -161,7 +161,7 @@ def test_open_reports_what_the_page_says_and_the_errors_it_threw(
 
     async def fake_visit(session, url):
         return {"url": url, "title": "Test site", "origin": "http://127.0.0.1:8000",
-                "report": {"returning": True, "age_days": 30},
+                "report": {"returning": True, "age_days": 30}, "cookies": [],
                 "errors": ["TOKEN_DAYS is not defined"]}
 
     monkeypatch.setattr("fleet.sessions.visit", fake_visit)
@@ -170,6 +170,27 @@ def test_open_reports_what_the_page_says_and_the_errors_it_threw(
     out = capsys.readouterr().out
     assert "page says: returning=true age_days=30" in out
     assert "page error: TOKEN_DAYS is not defined" in out
+
+
+def test_simulated_time_is_refused_for_a_live_profile(fake_playwright, root, capsys):
+    """Test work and live sessions stay apart: a live profile never gets a
+    simulated clock, even for a local address."""
+    run("create", "tester", "--root", root)
+    capsys.readouterr()
+
+    assert run("open", "tester", "--url", LOCAL, "--age", "30d", "--root", root) == 1
+
+    err = capsys.readouterr().err
+    assert "limited to test profiles" in err and "--test" in err
+    assert fake_playwright.playwright.chromium.persistent_calls == []   # nothing was launched
+    assert saved(root, "tester").kind == "live"
+
+
+def test_create_test_names_the_kind(root, capsys):
+    assert run("create", "tester", "--test", "--root", root) == 0
+    assert saved(root, "tester").kind == "test"
+    assert run("list", "--root", root) == 0
+    assert "test" in capsys.readouterr().out
 
 
 def test_bad_duration_and_unknown_profile_exit_1(root, capsys):
@@ -213,7 +234,8 @@ def test_snapshot_then_restore_into_another_profile(fake_playwright, root, capsy
     out = capsys.readouterr().out
     assert "snapshot ->" in out and "treat it like a password" in out
     # a snapshot opens the browser on the profile: it is recorded as one
-    assert history(root, "tester") == [("create", ""), ("open", "snapshot"), ("snapshot", str(state_file))]
+    assert history(root, "tester") == [
+        ("create", ""), ("open", "snapshot"), ("snapshot", f"manual {state_file}")]
 
     run("create", "copy", "--root", root)
     capsys.readouterr()

@@ -426,6 +426,36 @@ def test_resume_in_a_profile_opens_the_same_profile(world, tmp_path, monkeypatch
     with ProfileStore() as profiles:
         assert profiles.get("main").opens == 2   # one per attempt, both recorded
 
+def test_a_test_profile_is_refused_by_live_workflows(world, tmp_path, monkeypatch, capsys):
+    from browser.profiles import ProfileStore
+
+    profiles_root(tmp_path, monkeypatch)
+    with ProfileStore() as profiles:
+        profiles.create("lab", kind="test")
+
+    assert run_cli(world, "run", "signup", "--profile", "lab") == 1
+
+    assert world.solves == 0 and world.driver.open_count == 0
+    assert "is a test profile" in capsys.readouterr().out
+
+
+def test_the_workflow_claims_the_profile_and_lets_go_of_it(world, tmp_path, monkeypatch):
+    from browser.locks import FileLock
+    from browser.profiles import ProfileStore
+
+    profiles_root(tmp_path, monkeypatch)
+    with ProfileStore() as profiles:
+        profiles.create("main")
+        lock_path = profiles.lock_path("main")
+
+    assert run_cli(world, "run", "signup", "--profile", "main") == 0
+
+    assert lock_path.exists()
+    lock = FileLock(lock_path)
+    lock.acquire()                                       # free: the run released its claim
+    lock.release()
+
+
 # -- `python -m app signup` (the same flow through RegistrationWorkflow) -------
 
 

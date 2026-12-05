@@ -27,6 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 from .profiles import (
+    TEST,
     ProfileStore,
     format_pairs,
     restore,
@@ -222,7 +223,7 @@ async def lifecycle_demo(store: ProfileStore, *, headless: bool = True, say=prin
     check the demo without reading its output.
     """
     name, copy = "demo", "demo-copy"
-    store.create(name)
+    store.create(name, kind=TEST, renew_after_s=7 * 86400)   # test profiles: the demo moves clocks
     results: dict = {}
     with LocalTestSite() as site:
         url = site.base_url + "/"
@@ -248,7 +249,7 @@ async def lifecycle_demo(store: ProfileStore, *, headless: bool = True, say=prin
             f"({results['snapshot']['cookies']} cookie(s), "
             f"{results['snapshot']['origins']} origin(s))")
 
-        store.create(copy)
+        store.create(copy, kind=TEST, renew_after_s=7 * 86400)
         await restore(store, copy, snapshot_path, headless=headless)
         say(f"\n5. Restored into '{copy}' from the snapshot, opened with a simulated "
             "age of 30d - the numbers of step 3, one visit later")

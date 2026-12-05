@@ -15,6 +15,7 @@ Usage:
 import argparse
 import asyncio
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -157,6 +158,25 @@ def cmd_config_set(args) -> int:
     print(f"  {args.key} = {args.value}")
     conn.close()
     return 0
+
+
+@asynccontextmanager
+async def _workflow_browser(profile_name, profile_dir):
+    """The run's browser. With a profile it is that profile's own browser,
+    and the profile is claimed for the run: the session manager and the
+    command line cannot use it meanwhile (and are told who holds it)."""
+    from browser.manager import BrowserManager
+    from browser.profiles import ProfileStore, claim_profile
+
+    if not profile_dir:
+        async with BrowserManager(headless=False, timeout_ms=30000) as manager:
+            yield manager
+        return
+    with ProfileStore() as profiles:
+        async with claim_profile(profiles, profile_name, purpose="workflow"):
+            async with BrowserManager(headless=False, timeout_ms=30000,
+                                      shared=False) as manager:
+                yield manager
 
 
 async def _signup(args):
@@ -320,12 +340,19 @@ def cmd_workflow_run(args) -> int:
 
             try:
                 with ProfileStore() as profiles:
-                    profile_dir = profiles.get(profile_name).path
+                    profile = profiles.get(profile_name)
             except UnknownProfileError as exc:
                 print(f"[workflow] {exc} Create it first: "
                       f"python -m fleet sessions create {profile_name}")
                 conn.close()
                 return 1
+            if profile.kind != "live":
+                # simulated time lives in test profiles; live workflows never do
+                print(f"[workflow] profile {profile_name!r} is a test profile: live "
+                      "workflows run in live profiles only")
+                conn.close()
+                return 1
+            profile_dir = profile.path
 
         if dry_run:
             # rehearsal only: no captcha spend, no proxy traffic, no account
@@ -342,9 +369,9 @@ def cmd_workflow_run(args) -> int:
                 conn.close()
                 return 1
 
-        # with a profile only that profile's browser is started, no shared one
-        async with BrowserManager(headless=False, timeout_ms=30000,
-                                  shared=not profile_dir) as manager:
+        # with a profile only that profile's browser is started (no shared
+        # one), and the profile is claimed for the time of the run
+        async with _workflow_browser(profile_name, profile_dir) as manager:
             session_kwargs = {}
             if preflight:
                 session_kwargs["proxy"] = preflight["proxy"]

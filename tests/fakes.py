@@ -160,8 +160,8 @@ class FakeContext:
         self.init_kwargs: dict = {}
         self.storage_state_paths: list[str | None] = []
         # Cookies added through add_cookies(); a persistent-context fake
-        # may also start with some.
-        self.cookies: list[dict] = []
+        # may also start with some. (Not named ``cookies``: that is the method.)
+        self.cookie_jar: list[dict] = []
         self.add_cookies_calls: list[dict] = []
         # API responses default to 401 (not logged in); tests may override.
         default = getattr(browser, "default_api_response", None) if browser else None
@@ -184,14 +184,17 @@ class FakeContext:
         self.pages.append(page)
         return page
 
+    async def cookies(self, urls=None) -> list[dict]:
+        return [dict(cookie) for cookie in self.cookie_jar]
+
     async def add_cookies(self, cookies: list[dict]) -> None:
         self.add_cookies_calls.extend(dict(cookie) for cookie in cookies)
-        self.cookies.extend(dict(cookie) for cookie in cookies)
+        self.cookie_jar.extend(dict(cookie) for cookie in cookies)
 
     async def storage_state(self, path: str | None = None) -> dict:
         # the path is recorded, not written: tests pass names like "saved.json"
         self.storage_state_paths.append(path)
-        return {"cookies": self.cookies or [{"name": "fake", "value": "1"}], "origins": []}
+        return {"cookies": self.cookie_jar or [{"name": "fake", "value": "1"}], "origins": []}
 
     async def close(self) -> None:
         self.close_calls += 1
@@ -209,6 +212,12 @@ class FakeBrowserType:
         self.launched: list[FakeBrowser] = []
         self.persistent_calls: list[tuple[str, dict]] = []
         self.persistent_contexts: list[FakeContext] = []
+        # Exceptions raised by the next launches, one per entry, in order
+        # (an empty list means "use launch_error").
+        self.launch_script: list = []
+        # What ``window.sessionReport()`` returns for a profile directory:
+        # becomes the page's evaluate_return for that user_data_dir.
+        self.persistent_reports: dict = {}
         # Pre-seeds FakeRequestContext responses for contexts created by
         # this driver (used by CLI tests before a context is reachable).
         self.default_api_response: FakeAPIResponse | None = None
@@ -226,12 +235,19 @@ class FakeBrowserType:
         """Mirror Playwright: its own browser, one page already open, the
         launch options on the context."""
         self.persistent_calls.append((user_data_dir, dict(kwargs)))
-        if self.launch_error is not None:
-            raise self.launch_error
+        if self.launch_script:
+            error = self.launch_script.pop(0)
+        else:
+            error = self.launch_error
+        if error is not None:
+            raise error
         context = FakeContext(FakeBrowser(self, kwargs.get("headless", False)))
         context.user_data_dir = user_data_dir
         context.init_kwargs = {"user_data_dir": user_data_dir, **kwargs}
-        context.pages.append(FakePage(context))
+        page = FakePage(context)
+        if user_data_dir in self.persistent_reports:
+            page.evaluate_return = self.persistent_reports[user_data_dir]
+        context.pages.append(page)
         self.persistent_contexts.append(context)
         return context
 
