@@ -47,10 +47,12 @@ from pathlib import Path
 from browser.manager import BrowserManager
 from browser.profiles import (
     ProfileStore,
+    capture_snapshot,
     claim_profile,
     launch_profile,
     open_profile,
     restore,
+    restore as restore_state,
     snapshot,
 )
 from fleet.engine import StepResult, StepSpec, WorkflowSpec, WorkflowEngine
@@ -62,7 +64,6 @@ PASS_INPUT = 'input[name="pass"]'
 CODE_INPUT = 'input[name="code"]'
 SUBMIT = "form button"
 STEP_ORDER = ("open_site", "signup", "verify_email", "login", "validate", "persist_session")
-CHECKPOINT = "checkpoint"          # optional, between login and validate
 HUMAN_GATE_REASON = (
     "the site asks for a one-time code it shows only on its own console; "
     "a person has to read it and enter it")
@@ -169,12 +170,20 @@ async def _poll(ctx, path: str, until, timeout_s: float | None = None) -> dict |
 # -- step actions -----------------------------------------------------------
 
 
+# _crash_now prints the run id and then HOLDS - it does not exit. The
+# parent kills the tree the moment it reads the id, so the browser dies
+# mid-step with the process: a real hard kill. (An os._exit here would
+# leave the browser to Playwright's driver, which closes it CLEANLY about
+# a second later - a graceful shutdown wearing a crash costume; verified
+# both ways against what the profile holds on disk.)
+CRASH_HOLD_S = 600
+
+
 def _crash_now(ctx, step: str) -> None:
-    """The crash scenarios: die at the start of ``step``, mid-run, like a
-    real crash - nothing is cleaned up, the browser dies with the process."""
+    """Hold at the start of ``step`` for the parent to kill the tree."""
     if ctx.get("crash_after") == step:
         print(ctx["run_id"], flush=True)
-        os._exit(9)
+        time.sleep(CRASH_HOLD_S)
 
 
 async def step_open_site(ctx) -> StepResult:
@@ -274,24 +283,6 @@ async def step_login(ctx) -> StepResult:
     return StepResult.permanent("the site refused the login (wrong password or unverified)")
 
 
-async def step_checkpoint(ctx) -> StepResult:
-    """Close the browser and open it again, so the session is on disk.
-
-    The browser writes cookies to disk late - about half a minute after
-    it got them - and a hard kill before that loses them. A clean close
-    writes them at once, so a checkpoint right after a step that changed
-    the session is what makes a crash soon afterwards survivable. Only a
-    profile can be reopened: a session without one is gone when its
-    browser closes.
-    """
-    if not ctx.get("profile"):
-        return StepResult.permanent(
-            "a checkpoint needs a profile: a session without one cannot be reopened")
-    await ctx["browser"].restart()
-    _trace(ctx)["checkpoints"] = _trace(ctx).get("checkpoints", 0) + 1
-    return StepResult.ok()
-
-
 async def step_validate(ctx) -> StepResult:
     """The gate before any success: the site must recognize the session."""
     _crash_now(ctx, "validate")
@@ -326,26 +317,24 @@ def build_account_workflow(*, max_attempts: int = 3, backoff_s: float = 0.5,
                            checkpoint: bool = False) -> WorkflowSpec:
     """The acceptance workflow: account flow plus the restart check.
 
-    With ``checkpoint`` a clean close-and-reopen follows the login, so the
-    session is on disk before the run goes on (see :func:`step_checkpoint`).
+    With ``checkpoint`` the login is a checkpoint step: its success is
+    recorded only after the engine's ``ctx["checkpoint"]`` hook saved the
+    browser's state to durable storage, so a hard kill after it cannot
+    leave the record claiming a session the browser no longer has.
 
     ``backoff_s`` is the login step's retry delay (times the attempt
     number), i.e. how long the run is prepared to wait out the site's
     trust gate: six attempts at 0.5s cover a gate of about 7s.
     """
-    steps = [
+    return WorkflowSpec(name="acceptance", steps=[
         StepSpec(name="open_site", action=step_open_site, max_attempts=max_attempts),
         StepSpec(name="signup", action=step_signup, max_attempts=max_attempts),
         StepSpec(name="verify_email", action=step_verify_email, max_attempts=max_attempts),
-        StepSpec(name="login", action=step_login, max_attempts=6, backoff_s=backoff_s),
-    ]
-    if checkpoint:
-        steps.append(StepSpec(name=CHECKPOINT, action=step_checkpoint, max_attempts=1))
-    steps += [
+        StepSpec(name="login", action=step_login, max_attempts=6, backoff_s=backoff_s,
+                 checkpoint=checkpoint),
         StepSpec(name="validate", action=step_validate, max_attempts=2),
         StepSpec(name="persist_session", action=step_persist_session, max_attempts=1),
-    ]
-    return WorkflowSpec(name="acceptance", steps=steps)
+    ])
 
 
 def _timed(spec: WorkflowSpec, trace: dict) -> WorkflowSpec:
@@ -364,7 +353,7 @@ def _timed(spec: WorkflowSpec, trace: dict) -> WorkflowSpec:
                 spent[step.name] = round(spent.get(step.name, 0.0) + time.monotonic() - started, 2)
 
         return StepSpec(name=step.name, action=timed, max_attempts=step.max_attempts,
-                        backoff_s=step.backoff_s)
+                        backoff_s=step.backoff_s, checkpoint=step.checkpoint)
 
     return WorkflowSpec(name=spec.name, steps=[wrapped(step) for step in spec.steps])
 
@@ -421,6 +410,9 @@ async def run_account_workflow(
         run_id = resume_run_id
     ctx["run_id"] = run_id
     before = (await run_store.get_run(run_id)) or {}
+    if profile:
+        ctx["checkpoint"] = _checkpoint_hook(store, profile, run_id, ctx)
+        ctx["restore"] = _restore_hook(store, profile)
     spec = _timed(spec_factory(), trace)
 
     async with _claim(store, profile):
@@ -432,6 +424,49 @@ async def run_account_workflow(
     after = await run_store.get_run(run_id)
     return _measured(run_id, status, before, after, time.monotonic() - started,
                      browser, trace, username, resumed=resume_run_id is not None)
+
+
+def _checkpoint_hook(store: ProfileStore, profile: str, run_id: int, ctx: dict):
+    """The engine's ``ctx["checkpoint"]``: save the open browser's state
+    to a per-run file, named for the step it belongs to."""
+    async def checkpoint(step: str) -> None:
+        session = await ctx["browser"].open()
+        if not session.pages:                  # a real browser has one; make sure there is a page
+            await session.new_page()
+        await capture_snapshot(
+            store, store.get(profile), session,
+            path=_checkpoint_path(store, profile, run_id, step), kind="checkpoint")
+        _trace(ctx)["checkpoints"] = _trace(ctx).get("checkpoints", 0) + 1
+        _trace(ctx)["last_checkpoint"] = step
+    return checkpoint
+
+
+def _checkpoint_path(store: ProfileStore, profile: str, run_id: int, step: str) -> Path:
+    return Path(store.root) / "snapshots" / profile / f"run-{run_id}-{step}.json"
+
+
+def _restore_hook(store: ProfileStore, profile: str):
+    """The engine's ``ctx["restore"]``: put the browser back into the
+    newest saved checkpoint of the steps the record calls successful, and
+    say which one it was (None: nothing could be put back)."""
+    async def restore(kept: list) -> str | None:
+        folder = Path(store.root) / "snapshots" / profile
+        newest = None
+        for path in sorted(folder.glob("run-*-*.json")):
+            step = path.stem.split("-", 2)[-1]
+            if step in kept:
+                newest = (path, step)          # sorted order: the last match is newest
+        if newest is None:
+            return None
+        path, step = newest
+        try:
+            await restore_state(store, profile, path)
+        except (ValueError, OSError) as exc:
+            logger.warning("Checkpoint %s failed validation (%s); nothing is put back.",
+                           path.name, exc)
+            return None
+        return step
+    return restore
 
 
 def _measured(run_id: int, status: str, before: dict, after: dict, duration_s: float,

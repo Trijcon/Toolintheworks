@@ -27,6 +27,7 @@ session manager, and a claim does not survive the process that holds it.
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -60,6 +61,7 @@ DEFAULT_ROOT = "profiles"
 DEFAULT_RENEW_AFTER_S = 7 * 86400.0
 #: Key under which ``snapshot`` notes when and for which profile it was taken.
 STATE_NOTE_KEY = "_toolintheworks"
+STATE_DIGEST_KEY = "_digest"           # sha256 of the state, without the note
 #: How long ``wipe`` waits for a directory Chromium has not released yet.
 WIPE_ATTEMPTS = 50
 WIPE_RETRY_S = 0.1
@@ -1075,15 +1077,32 @@ def aged_cookies(cookies, age: timedelta) -> tuple[list[dict], int]:
     return kept, expired
 
 
+def _state_digest(state: dict) -> str:
+    """sha256 over exactly what a browser consumes (cookies and origins),
+    canonically serialized - so a tampered or truncated file shows."""
+    body = {key: state.get(key) for key in ("cookies", "origins")}
+    return hashlib.sha256(json.dumps(body, sort_keys=True).encode("utf-8")).hexdigest()
+
+
 def write_state(path, state: dict, note: dict) -> None:
-    """Save a storage state; ``note`` goes under one extra key Playwright ignores."""
+    """Save a storage state: the note and the state's digest go under one
+    extra key Playwright ignores. The write is atomic - a reader never
+    sees half a file."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps({**state, STATE_NOTE_KEY: note}, indent=2), encoding="utf-8")
+    payload = {**state, STATE_NOTE_KEY: note, STATE_DIGEST_KEY: _state_digest(state)}
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(tmp, target)
 
 
 def load_state(path) -> tuple[dict, dict]:
-    """``(state, note)`` from a storage-state file, written here or by Playwright."""
+    """``(state, note)`` from a storage-state file, written here or by Playwright.
+
+    A file this tool wrote carries a digest; one that does not match (a
+    truncated or hand-edited file) raises rather than restoring corrupted
+    state. Files Playwright wrote elsewhere have no digest and pass.
+    """
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -1092,6 +1111,9 @@ def load_state(path) -> tuple[dict, dict]:
         raise ValueError(
             f"{path!r} is not a storage-state file (it needs 'cookies' and 'origins' lists)."
         )
+    wanted = data.get(STATE_DIGEST_KEY)
+    if wanted is not None and wanted != _state_digest(data):
+        raise ValueError(f"{path!r} failed its integrity check (digest mismatch)")
     return data, data.get(STATE_NOTE_KEY) or {}
 
 

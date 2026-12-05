@@ -511,13 +511,26 @@ class SessionManager:
             await self.retire(profile, trigger="unhealthy")
             return "retired"
         newest = self.store.latest_snapshot(profile.name, generation=profile.generation)
+        restored = False
+        rebuilt_note = ""
         if mode == "restore" and newest is not None:
-            await restore(self.store, profile.name, newest["path"])
-            action = "restored"
+            try:
+                await restore(self.store, profile.name, newest["path"])
+            except ValueError as exc:
+                # the snapshot itself is broken (truncated, digest mismatch):
+                # it must not become the profile's next state - rebuild instead
+                rebuilt_note = f" (its snapshot failed validation: {exc})"
+                logger.warning("Snapshot of %s failed validation (%s); rebuilding.",
+                               profile.name, exc)
+            else:
+                action = "restored"
+                restored = True
         else:
+            rebuilt_note = " (no snapshot to restore)"
+        if not restored:
             async with claim_profile(self.store, profile.name, purpose="rebuild"):
                 await wipe(profile)
-            action = "rebuilt" + ("" if mode == "recreate" else " (no snapshot to restore)")
+            action = "rebuilt" + ("" if mode == "recreate" else rebuilt_note)
         # a check afterwards says whether that helped
         try:
             again, failed = await self._open_checked(profile, f"check after {action}")

@@ -6,6 +6,7 @@ is in test_sessions_live.py.
 """
 
 import asyncio
+import json
 from collections import deque
 from urllib.parse import urlsplit
 
@@ -406,42 +407,71 @@ def fast_checkpoint_spec():
     return spec
 
 
-def test_the_checkpoint_sits_between_login_and_validate_when_asked_for():
-    assert [step.name for step in build_account_workflow().steps] == list(STEP_ORDER)
-    assert [step.name for step in build_account_workflow(checkpoint=True).steps] == [
-        *STEP_ORDER[:4], "checkpoint", *STEP_ORDER[4:]]
+# -- the checkpoint: the login's state is on disk before it counts -------------
 
 
-def test_a_checkpoint_reopens_the_profile(tmp_path, fake_playwright):
+def test_the_checkpoint_is_the_login_step_when_asked_for():
+    assert all(step.checkpoint is False
+               for step in build_account_workflow().steps)
+    login = build_account_workflow(checkpoint=True).step("login")
+    assert login.checkpoint is True                     # its success waits for the save
+
+
+def test_the_checkpoint_hook_saves_the_open_sessions_state(tmp_path, fake_playwright):
     ctx = make_ctx(tmp_path, scripted([state(signed_in=USER)]), profile="keeper")
 
     async def scenario():
+        checkpoint = acceptance._checkpoint_hook(ctx["store"], "keeper", 7, ctx)
         async with claim_profile(ctx["store"], "keeper", purpose="test"):
-            return await acceptance.step_checkpoint(ctx)
+            await checkpoint("login")
+        restore = acceptance._restore_hook(ctx["store"], "keeper")
+        return await restore(["login", "persist_session"])
 
-    assert asyncio.run(scenario()).succeeded
-    assert len(fake_playwright.playwright.chromium.persistent_calls) == 1   # opened again
-    assert ctx["trace"]["checkpoints"] == 1
+    saved_to = asyncio.run(scenario())
 
-
-def test_a_session_without_a_profile_cannot_be_checkpointed(tmp_path, fake_playwright):
-    ctx = make_ctx(tmp_path, scripted([state()]), profile=None)
-
-    result = asyncio.run(acceptance.step_checkpoint(ctx))
-
-    assert result.is_permanent and "needs a profile" in result.error
-    assert fake_playwright.playwright.chromium.launch_kwargs == []     # nothing reopened
+    assert saved_to == "login"                     # the newest of the kept steps
+    from browser.profiles import load_state
+    saved, note = load_state(acceptance._checkpoint_path(ctx["store"], "keeper", 7, "login"))
+    assert saved["cookies"] and note["profile"] == "keeper"
+    assert ctx["trace"]["checkpoints"] == 1 and ctx["trace"]["last_checkpoint"] == "login"
 
 
-def test_a_run_with_a_checkpoint_opens_three_times_and_completes(tmp_path, fake_playwright):
+def test_the_restore_hook_skips_a_checkpoint_that_fails_validation(
+        tmp_path, fake_playwright):
+    ctx = make_ctx(tmp_path, scripted([state()]), profile="keeper")
+
+    async def scenario():
+        checkpoint = acceptance._checkpoint_hook(ctx["store"], "keeper", 3, ctx)
+        async with claim_profile(ctx["store"], "keeper", purpose="test"):
+            await checkpoint("login")
+        path = acceptance._checkpoint_path(ctx["store"], "keeper", 3, "login")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["cookies"].append({"name": "smuggled", "value": "1"})
+        path.write_text(json.dumps(data), encoding="utf-8")   # tampered after the digest
+        restore = acceptance._restore_hook(ctx["store"], "keeper")
+        return await restore(["login"])
+
+    put_back = asyncio.run(scenario())
+
+    assert put_back is None               # corrupted state is refused, not restored
+
+
+def test_the_restore_hook_says_so_when_nothing_was_saved(tmp_path):
+    ctx = make_ctx(tmp_path, scripted([state()]), profile="keeper")
+    restore = acceptance._restore_hook(ctx["store"], "keeper")
+    assert asyncio.run(restore(["login"])) is None
+
+
+def test_a_run_with_a_checkpoint_completes_and_saves_once(tmp_path, fake_playwright):
     measured = run_through_engine(tmp_path, scripted(FULL_FLOW), profile="keeper",
                                   spec_factory=fast_checkpoint_spec)
 
     assert measured["completed"]
-    assert [name for name in measured["steps"]] == [*STEP_ORDER[:4], "checkpoint", *STEP_ORDER[4:]]
-    assert measured["launches"] == 3            # the run, the checkpoint, the restart check
     assert measured["trace"]["checkpoints"] == 1 and measured["trace"]["restart_survived"]
-    assert acceptance._marks(measured) == "s" * 7
+    assert acceptance._marks(measured) == "s" * 6
+    expected = (tmp_path / "profiles" / "snapshots" / "keeper"
+                / f"run-{measured['run_id']}-login.json")
+    assert expected.exists()                            # the login's state is on disk
 
 
 # -- the summary ---------------------------------------------------------------
