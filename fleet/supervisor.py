@@ -69,15 +69,29 @@ class RecoverySupervisor:
         max_resumes: int = 8,
         concurrency: int = 2,
         executor_id: str = "supervisor",
+        runner=None,
         say=None,
         now=time.time,
         sleep=asyncio.sleep,
+        tick=None,
     ):
         """``workflows`` maps a run's name to a callable ``spec(params,
         run)`` returning the WorkflowSpec to execute the run with (a run
-        whose name has no entry is left alone)."""
+        whose name has no entry is left alone).
+
+        ``runner``, when given, replaces the built-in engine execution:
+        ``await runner(run_id, name, params, run)`` returns the verdict
+        ("completed" / "failed" / "blocked"). It is how a service hands
+        the supervisor a workflow whose context (browsers, stores) is
+        built outside the engine.
+
+        ``tick`` runs at the start of every pass - the service puts the
+        schedule bookkeeping there (due schedules queue their runs).
+        """
         self.runs = run_store
         self.workflows = dict(workflows)
+        self.runner = runner
+        self.tick = tick
         self.poll_interval_s = poll_interval_s
         self.lease_s = lease_s
         self.heartbeat_interval_s = heartbeat_interval_s
@@ -132,6 +146,11 @@ class RecoverySupervisor:
         counts both.
         """
         did = {key: 0 for key in EVENTS}
+        if self.tick is not None:
+            try:
+                await self.tick()
+            except Exception:
+                logger.exception("The pass's tick failed; runs are still considered.")
         open_runs = [run for run in await self.runs.list_runs()
                      if run["status"] in ("queued", "running", "failed", "blocked")]
         for run in open_runs:
@@ -150,8 +169,8 @@ class RecoverySupervisor:
         keys). An empty list means: nothing was due for it.
         """
         run_id, name = run["id"], run["name"]
-        if name not in self.workflows:
-            return []
+        if self.runner is None and name not in self.workflows:
+            return []          # without a runner, the spec factories decide what is ours
         status = run["status"]
 
         if status == "blocked":
@@ -227,8 +246,25 @@ class RecoverySupervisor:
         """Execute a claimed run to its next resting place, heartbeating
         the claim while it runs; returns the engine's verdict. Never
         raises: a failure to even build the spec is the run's failure."""
-        factory = self.workflows[name]
         params = run.get("params") or {}
+        if self.runner is not None:
+            heartbeat = asyncio.create_task(self._heartbeat(run_id))
+            self._active.add(run_id)
+            try:
+                return await self.runner(run_id, name, params,
+                                         await self.runs.get_run(run_id),
+                                         retry_failed=retry_failed)
+            except Exception as exc:
+                logger.exception("Run %d (%s) died while executing.", run_id, name)
+                await self.runs.record_event(run_id, "postponed",
+                                             f"executor error: {type(exc).__name__}: {exc}")
+                await self.runs.postpone(run_id, self.next_retry_at(run))
+                await self.runs.release_run(run_id, self.executor_id)
+                return "postponed"
+            finally:
+                heartbeat.cancel()
+                self._active.discard(run_id)
+        factory = self.workflows[name]
         try:
             spec = factory(params, await self.runs.get_run(run_id))
         except Exception as exc:
