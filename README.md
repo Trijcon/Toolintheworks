@@ -213,6 +213,43 @@ A run that is merely interrupted is a different matter: the engine
 persists every finished step, and the resume picks up at the first step
 without a success.
 
+### Unattended operation: the service, the supervisor, endurance
+
+```bash
+python -m fleet service --init                      # writes service.toml
+python -m fleet service --config service.toml       # runs until stopped
+python -m fleet endurance --hours 24 --every-s 300 --work endurance
+```
+
+`fleet service` is one process that keeps the work going: schedules queue
+their runs on an interval (a missed interval queues ONE run, not one per
+missed period), the recovery supervisor starts them, resumes recoverable
+failures with exponential backoff (bounded by `max_resumes`), parks runs
+that need a person, and takes over runs whose executor died (a stale
+lease). The session manager can keep the browser profiles healthy on its
+own schedule. Health prints one line per interval and lands in
+`health.json` next to the database; SIGINT/SIGTERM wind everything down
+and close the store. `deploy/toolintheworks.service` is the systemd unit.
+
+Workflows are checkpointed: a state-changing step's success is recorded
+only after its browser state was saved to a digest-verified file, so the
+record never claims a session a crash could have lost - a resumed run is
+put back into the newest saved state and only the steps after it re-run.
+
+The evidence, in `tests/test_autonomy_live.py` (real browsers and real
+processes, 127.0.0.1 only): a service killed hard mid-run is recovered by
+the next start (log: one `started`, one `requeued`, one `completed`), and
+two services on one database execute a scheduled run exactly once.
+
+`fleet endurance` schedules the acceptance workflow on an interval for as
+long as asked and reports completion rate, recovery and its latency,
+execution times, duplicates, human interventions, failure
+classifications and the process's memory (first to last). Measured
+locally (2 minutes, a run every 20s): 6 runs, 6 completed, 0 duplicates,
+0 interventions, mean 1.9s / max 3.2s. The 24-hour number is the same
+command on the VPS. `deploy/verify_linux.py` runs the whole verification
+on a fresh machine; it needs no keys, proxy or network.
+
 ## Tests
 
 ```bash
@@ -220,13 +257,14 @@ python -m pytest -q
 ```
 
 Offline by design: Playwright, 2Captcha, mail.tm and Redis are all faked,
-so the suite needs no browser, network, keys or server (539 tests). One
-file is opt-in and starts a real headless Chromium, against the bundled
-local test site only: the session lifecycle, the session manager, the age
-experiment and the whole acceptance suite (12 tests, about 2 minutes):
+so the suite needs no browser, network, keys or server (570 tests). The
+opt-in files start real headless Chromium against the bundled local test
+site only - the session lifecycle, the session manager, the age
+experiment, the acceptance suite, and the autonomy evidence (a killed
+service recovered, duplicates refused), about 4 minutes:
 
 ```bash
-TOOLINTHEWORKS_LIVE=1 python -m pytest tests/test_sessions_live.py
+TOOLINTHEWORKS_LIVE=1 python -m pytest tests/test_sessions_live.py tests/test_autonomy_live.py
 ```
 
 ## Configuration

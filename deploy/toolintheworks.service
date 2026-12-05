@@ -1,0 +1,25 @@
+# The workflow service as a systemd unit. Copy to
+# /etc/systemd/system/toolintheworks.service, edit the paths, then:
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now toolintheworks
+# Restart resilience is the service's own: a killed process's runs are
+# taken over by the next start (tests/test_autonomy_live.py proves it).
+
+[Unit]
+Description=Toolintheworks workflow service (schedules + recovery supervisor)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=linuxuser
+WorkingDirectory=/opt/toolintheworks
+ExecStart=/opt/toolintheworks/.venv/bin/python -m fleet service --config /opt/toolintheworks/service.toml
+Restart=always
+RestartSec=5
+# A hard stop is part of the design: the next start takes interrupted runs over.
+KillMode=control-group
+Environment=PYTHONIOENCODING=utf-8
+
+[Install]
+WantedBy=multi-user.target

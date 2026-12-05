@@ -159,6 +159,15 @@ def main(argv: list[str] | None = None) -> int:
 
     add_sessions_parser(subparsers)
 
+    endurance_parser = subparsers.add_parser(
+        "endurance",
+        help="Run the workflow service on a schedule and measure it "
+             "(the 24-hour evidence).")
+    endurance_parser.add_argument("--hours", type=float, default=24.0)
+    endurance_parser.add_argument("--every-s", type=float, default=300.0)
+    endurance_parser.add_argument("--minutes", type=float, default=None)
+    endurance_parser.add_argument("--work", default="endurance")
+
     service_parser = subparsers.add_parser(
         "service", help="The workflow service: schedules + the recovery supervisor.")
     service_parser.add_argument("--config", default="service.toml")
@@ -179,6 +188,14 @@ def main(argv: list[str] | None = None) -> int:
         return service_main(["--config", args.config,
                              *(["--init"] if args.init else []),
                              *(["--once"] if args.once else [])])
+    if args.command == "endurance":
+        from .endurance import main as endurance_main
+
+        argv = ["--hours", str(args.hours), "--every-s", str(args.every_s),
+                "--work", args.work]
+        if args.minutes is not None:
+            argv += ["--minutes", str(args.minutes)]
+        return endurance_main(argv)
 
     try:
         store = _open_store(args)
