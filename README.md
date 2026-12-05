@@ -32,7 +32,7 @@ cookies to `roblox_state.json` (gitignored - treat it like a password).
 
 | Package   | Purpose                                                            |
 |-----------|--------------------------------------------------------------------|
-| browser/  | Playwright lifecycle: manager, sessions (own context each), errors |
+| browser/  | Playwright lifecycle: manager, sessions, persistent profiles, page clock, local test site, errors |
 | roblox/   | Login flow, username validation/generation, session persistence    |
 | captcha/  | Async 2Captcha client (FunCaptcha tasks; blob capture via examples/)|
 | mail/     | mail.tm disposable-mailbox client (create address, poll inbox)     |
@@ -71,6 +71,47 @@ async def main():
   machine; jobs claim atomically through Redis, so a VPS worker and your
   PC can share one queue. See `examples/fleet_smoke.py` for a full run.
 
+## Browser sessions
+
+A **profile** is one browser that is closed between runs and keeps what it
+stored: cookies, local storage, cache, history. Opening it launches a
+browser on that profile directory, so the session simply continues.
+Nothing is added between opens - a profile's history is the list of opens
+recorded with it (`sessions show NAME`).
+
+```bash
+python -m fleet sessions create tester
+python -m fleet sessions open tester --url http://127.0.0.1:8000/
+python -m fleet sessions open tester --url http://127.0.0.1:8000/ --age 30d
+python -m fleet sessions snapshot tester --out states/tester.json
+python -m fleet sessions restore copy --state states/tester.json --age 30d
+python -m fleet sessions list | show tester | delete tester
+python -m fleet sessions demo        # the whole lifecycle on a local test site
+```
+
+- **Persistent profile**: `create`, then `open` as often as needed.
+  Headless by default, so it runs on a server (`--headed` to watch).
+- **Reproducible states**: `snapshot` writes a Playwright storage-state
+  file; `restore` empties a profile and loads one, requesting nothing
+  from any site, so a test returns to one known state as often as it likes.
+- **Configurable age**, as two different things on purpose:
+  - `open --age 30d` starts the *page's* clock 30 days after the session
+    began (Playwright's Clock API). Scripts in the page see an old
+    session. The browser's own clock (cookie lifetimes, cache) and the
+    server's clock do not move.
+  - `restore --age 30d` moves every cookie's expiry 30 days closer and
+    leaves out the ones that lapsed - the part a page clock cannot do.
+- **Where that is allowed**: `--age` / `--now` are refused for any URL
+  that is not a local address unless `--authorized` states that the
+  environment permits time-simulation tests. It is a stated limit, not a lock.
+
+`python -m fleet sessions demo` shows all of it against a small site the
+tool serves on 127.0.0.1, and prints what the page and the server each see
+at every step. Nothing leaves the machine.
+
+`workflow run signup --profile NAME` runs a workflow in a persistent
+profile. `profiles/` holds real sessions and is gitignored, like `states/`.
+
 ## Tests
 
 ```bash
@@ -78,7 +119,13 @@ python -m pytest -q
 ```
 
 Offline by design: Playwright, 2Captcha, mail.tm and Redis are all faked,
-so the suite needs no browser, network, keys or server (170+ tests).
+so the suite needs no browser, network, keys or server (420+ tests). One
+file is opt-in and starts a real headless Chromium - against the bundled
+local test site only:
+
+```bash
+TOOLINTHEWORKS_LIVE=1 python -m pytest tests/test_sessions_live.py
+```
 
 ## Configuration
 

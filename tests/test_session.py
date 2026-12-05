@@ -13,7 +13,7 @@ from browser.exceptions import (
     NavigationTimeoutError,
 )
 from browser.session import Session
-from fakes import FakeContext, make_browser_with_context
+from fakes import FakeContext, FakePage, make_browser_with_context
 
 
 def make_session(timeout_ms: int = 5000) -> tuple[Session, FakeContext]:
@@ -136,3 +136,23 @@ def test_navigation_into_externally_closed_context_raises_context_closed():
 def test_invalid_session_timeout_raises():
     with pytest.raises(ValueError):
         Session(FakeContext(None), timeout_ms=-1)
+
+
+def test_adopt_tracks_a_page_the_context_started_with():
+    session, context = make_session(timeout_ms=5000)
+    existing = FakePage(context)
+    context.pages.append(existing)
+
+    session.adopt(existing)
+    session.adopt(existing)                 # twice: still tracked once
+
+    assert session.pages == (existing,)
+    assert existing.default_navigation_timeout == 5000
+
+
+def test_adopt_after_close_is_refused():
+    session, context = make_session()
+    asyncio.run(session.close())
+
+    with pytest.raises(ContextClosedError):
+        session.adopt(FakePage(context))

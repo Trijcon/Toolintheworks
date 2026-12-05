@@ -22,6 +22,8 @@ import json
 import uuid
 import time
 
+from logger import redact_url
+
 from .exceptions import StoreError
 from .jobs import (
     STATUS_DONE,
@@ -205,7 +207,10 @@ class RedisJobStore:
             client = redis.Redis.from_url(url, decode_responses=True)
             client.ping()
         except Exception as exc:
-            raise StoreError(f"Could not connect to Redis at {url!r}: {exc}") from exc
+            # the URL can carry a password - never echo it back
+            raise StoreError(
+                f"Could not connect to Redis at {redact_url(url)!r}: {exc}"
+            ) from exc
         return cls(client, prefix=prefix)
 
     # -- keys -------------------------------------------------------------

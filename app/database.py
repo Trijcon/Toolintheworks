@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS accounts (
 CREATE TABLE IF NOT EXISTS registrations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     username TEXT NOT NULL,
+    password TEXT NOT NULL DEFAULT '',
     email TEXT NOT NULL DEFAULT '',
     email_password TEXT NOT NULL DEFAULT '',
     state TEXT NOT NULL DEFAULT 'created',
@@ -46,5 +47,9 @@ def connect(db_path: str = "app.db") -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
+    # migrate pre-password databases
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(registrations)")}
+    if "password" not in cols:
+        conn.execute("ALTER TABLE registrations ADD COLUMN password TEXT NOT NULL DEFAULT ''")
     conn.commit()
     return conn

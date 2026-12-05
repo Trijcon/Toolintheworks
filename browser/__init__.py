@@ -1,5 +1,7 @@
 from .manager import BrowserManager
 from .session import Session
+from .clock import PageClock
+from .profiles import Profile, ProfileStore, open_profile, restore, snapshot, visit
 
 from .exceptions import (
     BrowserError,
@@ -9,11 +11,21 @@ from .exceptions import (
     NavigationTimeoutError,
     InvalidURLError,
     ContextClosedError,
+    ClockNotAuthorizedError,
+    UnknownProfileError,
+    ProfileInUseError,
 )
 
 __all__ = [
     "BrowserManager",
     "Session",
+    "PageClock",
+    "Profile",
+    "ProfileStore",
+    "open_profile",
+    "restore",
+    "snapshot",
+    "visit",
     "BrowserError",
     "BrowserLaunchError",
     "UnsupportedBrowserError",
@@ -21,4 +33,7 @@ __all__ = [
     "NavigationTimeoutError",
     "InvalidURLError",
     "ContextClosedError",
+    "ClockNotAuthorizedError",
+    "UnknownProfileError",
+    "ProfileInUseError",
 ]

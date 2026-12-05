@@ -165,6 +165,14 @@ class MailTmClient:
         logger.info("Created temp mailbox %s.", address)
         return MailAccount(address=address, password=password, token=token)
 
+    async def login(self, address: str, password: str) -> str:
+        """Re-authenticate an existing mailbox; returns the bearer token."""
+        token_data = await self._post("/token", {"address": address, "password": password})
+        token = token_data.get("token")
+        if not token:
+            raise MailAccountError("mail.tm login returned no token.")
+        return token
+
     async def list_messages(self, account: MailAccount) -> list[dict]:
         """Messages currently in the mailbox (summary form)."""
         data = await self._get("/messages?page=1", token=account.token)

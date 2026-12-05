@@ -8,17 +8,29 @@ Usage:
                                          run a distributed worker (long-running)
     python -m fleet worker --db fleet.db --handlers roblox.jobs:HANDLERS
                                          local worker against SQLite
+    python -m fleet sessions create tester
+    python -m fleet sessions open tester --url http://127.0.0.1:8000/
+                                         persistent browser profiles
 """
 
 import argparse
 import asyncio
 import json
+import logging
 import os
 import sys
 
+from logger import redact_url, setup_console_logging
+
 from .jobs import JobSpec
+from .sessions import add_sessions_parser, handle_sessions
 from .store import JobStore
 from .worker_runner import run_worker_forever
+
+# `python -m fleet` runs this file as "__main__": getLogger(__name__) would
+# sit outside the packages setup_console_logging() shows at INFO, and the
+# "Connected to queue" line was silently dropped.
+logger = logging.getLogger("fleet.__main__")
 
 
 def _status(store: JobStore) -> int:
@@ -51,6 +63,9 @@ def _enqueue(store: JobStore, kind: str, payload: str, max_attempts: int, timeou
 
 
 def _worker(args) -> int:
+    # without this the pool's INFO logs (startup banner, job results) are
+    # dropped and an idle worker is indistinguishable from a hung one
+    setup_console_logging()
     handlers_spec = args.handlers
     if args.backend:
         from .redis_store import RedisJobStore
@@ -60,6 +75,7 @@ def _worker(args) -> int:
         except Exception as exc:
             print(f"Could not connect to Redis: {exc}", file=sys.stderr)
             return 1
+        logger.info("Connected to queue %s", redact_url(args.backend))
     else:
         store = JobStore(args.db)
     try:
@@ -140,10 +156,14 @@ def main(argv: list[str] | None = None) -> int:
         help="This worker's environment tag (claims jobs whose runs_on is empty or matching).",
     )
 
+    add_sessions_parser(subparsers)
+
     args = parser.parse_args(argv)
 
     if args.command == "worker":
         return _worker(args)
+    if args.command == "sessions":
+        return handle_sessions(args)
 
     try:
         store = _open_store(args)

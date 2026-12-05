@@ -38,8 +38,8 @@ async def run_worker_forever(
     """
     handlers, registry = load_tools(handlers_spec)
     logger.info(
-        "Worker starting: %d handler(s), concurrency=%d, env=%r",
-        len(handlers), concurrency, env,
+        "Worker starting: %d handler(s) %s, concurrency=%d, env=%r - waiting for jobs",
+        len(handlers), sorted(handlers), concurrency, env,
     )
     pool = WorkerPool(
         store,

@@ -48,6 +48,20 @@ class Session:
     def is_closed(self) -> bool:
         return self._closed or self.context.is_closed()
 
+    def adopt(self, page: Page) -> Page:
+        """Start tracking a page that already exists in this context.
+
+        A persistent context (``BrowserManager.persistent_session``) opens
+        with one page; adopting it makes ``pages`` and ``navigate`` use
+        that page instead of opening a second one.
+        """
+        if self.is_closed:
+            raise ContextClosedError("Session is closed.")
+        page.set_default_navigation_timeout(self.timeout_ms)
+        if page not in self._pages:
+            self._pages.append(page)
+        return page
+
     async def new_page(self) -> Page:
         """Create a new page inside this session's own context.
 
