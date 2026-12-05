@@ -31,3 +31,15 @@ class InvalidURLError(NavigationError):
 
 class ContextClosedError(BrowserError):
     """Raised when an operation uses a closed browser context."""
+
+
+class ClockNotAuthorizedError(BrowserError):
+    """A simulated page clock was asked for outside a test environment."""
+
+
+class UnknownProfileError(BrowserError):
+    """No persistent profile has that name."""
+
+
+class ProfileInUseError(BrowserError):
+    """A profile's browser is still running, or its files are locked."""

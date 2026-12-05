@@ -154,3 +154,62 @@ def test_manager_still_shuts_down_after_session_errors(fake_playwright):
     manager = asyncio.run(scenario())
     assert not manager.is_running
     assert fake_playwright.playwright.stop_calls == 1
+
+
+# -- persistent profiles: a browser that keeps its directory ---------------------
+
+
+def test_persistent_session_launches_its_own_browser_on_the_profile(fake_playwright, tmp_path):
+    profile_dir = str(tmp_path / "profile")
+    viewport = {"width": 1280, "height": 720}
+
+    async def scenario():
+        manager = BrowserManager(headless=True)
+        session = await manager.persistent_session(
+            profile_dir, locale="en-US", viewport=viewport)
+        first_page = session.pages[0]
+        await manager.stop()
+        return manager, session, first_page
+
+    manager, session, first_page = asyncio.run(scenario())
+    assert fake_playwright.playwright.chromium.persistent_calls == [
+        (profile_dir, {"headless": True, "timeout": manager.timeout_ms,
+                       "locale": "en-US", "viewport": viewport})
+    ]
+    # no shared browser is launched just for a profile
+    assert fake_playwright.playwright.chromium.launch_kwargs == []
+    # the context's own page is the session's first page, with the timeout set
+    assert first_page.context is session.context
+    assert first_page.default_navigation_timeout == manager.timeout_ms
+    assert session.is_closed
+    assert manager.sessions == []
+    assert fake_playwright.playwright.stop_calls == 1
+
+
+def test_a_manager_for_profiles_only_starts_no_shared_browser(fake_playwright, tmp_path):
+    async def scenario():
+        async with BrowserManager(shared=False) as manager:
+            assert not manager.is_running
+            return await manager.persistent_session(str(tmp_path / "p"))
+
+    session = asyncio.run(scenario())
+    assert fake_playwright.playwright.chromium.launch_kwargs == []
+    assert session.is_closed
+    assert fake_playwright.playwright.stop_calls == 1
+
+
+def test_persistent_launch_failure_names_the_profile_and_leaks_nothing(fake_playwright, tmp_path):
+    fake_playwright.playwright.chromium.launch_error = RuntimeError("profile is in use")
+
+    with pytest.raises(BrowserLaunchError) as excinfo:
+        asyncio.run(BrowserManager().persistent_session(str(tmp_path / "busy")))
+
+    assert str(tmp_path / "busy") in str(excinfo.value)
+    assert isinstance(excinfo.value.__cause__, RuntimeError)
+    # the Playwright it started is shut down again
+    assert fake_playwright.playwright.stop_calls == 1
+
+
+def test_persistent_session_needs_a_directory():
+    with pytest.raises(ValueError):
+        asyncio.run(BrowserManager().persistent_session(""))

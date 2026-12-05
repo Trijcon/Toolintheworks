@@ -109,6 +109,18 @@ the hold appears, waits for you to complete it (300 s by default,
 filled and submitted again, and only a confirmed move to the site records
 the account.
 
+### Browser sessions on the VPS
+
+```bash
+./.venv/bin/python -m fleet sessions demo        # the whole lifecycle on a local test site
+./.venv/bin/python -m fleet sessions create main
+xvfb-run -a ./.venv/bin/python -m app workflow run signup --profile main
+```
+
+`sessions` opens its browser headless, so it needs no `xvfb-run`. A
+profile keeps whatever its runs leave in `profiles/<name>/` (gitignored -
+it holds sessions). `python -m fleet sessions --help` lists the rest.
+
 ## Distributed fleet (optional)
 
 For multiple workers sharing one queue, run Redis and point workers at it.

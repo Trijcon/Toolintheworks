@@ -8,6 +8,9 @@ Usage:
                                          run a distributed worker (long-running)
     python -m fleet worker --db fleet.db --handlers roblox.jobs:HANDLERS
                                          local worker against SQLite
+    python -m fleet sessions create tester
+    python -m fleet sessions open tester --url http://127.0.0.1:8000/
+                                         persistent browser profiles
 """
 
 import argparse
@@ -20,6 +23,7 @@ import sys
 from logger import redact_url, setup_console_logging
 
 from .jobs import JobSpec
+from .sessions import add_sessions_parser, handle_sessions
 from .store import JobStore
 from .worker_runner import run_worker_forever
 
@@ -152,10 +156,14 @@ def main(argv: list[str] | None = None) -> int:
         help="This worker's environment tag (claims jobs whose runs_on is empty or matching).",
     )
 
+    add_sessions_parser(subparsers)
+
     args = parser.parse_args(argv)
 
     if args.command == "worker":
         return _worker(args)
+    if args.command == "sessions":
+        return handle_sessions(args)
 
     try:
         store = _open_store(args)

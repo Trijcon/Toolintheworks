@@ -103,7 +103,9 @@ class FakeBrowserManager:
 
     def __init__(self, headless=False, timeout_ms=30000, **kwargs):
         self.headless = headless
+        self.shared = kwargs.get("shared", True)
         self.session = FakeSession()
+        self.persistent_opens = []          # (profile directory, launch options)
         FakeBrowserManager.last = self
 
     async def __aenter__(self):
@@ -115,6 +117,10 @@ class FakeBrowserManager:
     async def new_session(self, **kwargs):
         self.session.session_kwargs = kwargs
         return self.session
+
+    async def persistent_session(self, path, **kwargs):
+        self.persistent_opens.append((path, kwargs))
+        return await self.new_session(**kwargs)
 
 
 class World:
@@ -359,6 +365,66 @@ def test_resume_parks_again_when_nobody_does_the_hold(world, capsys):
     conn.close()
     assert "workflow status: blocked" in capsys.readouterr().out
 
+
+# -- `workflow run signup --profile NAME`: the run keeps a browser profile -----------
+
+
+def profiles_root(tmp_path, monkeypatch) -> str:
+    root = tmp_path / "profiles"
+    monkeypatch.setenv("TOOLINTHEWORKS_PROFILES", str(root))
+    return str(root)
+
+
+def test_run_in_a_profile_opens_that_profile_and_records_it(world, tmp_path, monkeypatch):
+    from browser.profiles import ProfileStore
+
+    root = profiles_root(tmp_path, monkeypatch)
+    with ProfileStore() as profiles:
+        profiles.create("main")
+
+    assert run_cli(world, "run", "signup", "--profile", "main") == 0
+
+    manager = FakeBrowserManager.last
+    assert manager.shared is False                 # no second, shared browser
+    # the profile's browser is launched with the solver's proxy and user agent
+    assert manager.persistent_opens == [(
+        str(tmp_path / "profiles" / "main"),
+        {"proxy": {"server": "http://proxy.example:8080"}, "user_agent": "SolverUA/1.0"})]
+    assert world.driver.submit_count == 1
+    with ProfileStore() as profiles:
+        saved, events = profiles.get("main"), profiles.events("main")
+    assert (saved.opens, saved.visits) == (1, 0)   # opened for a workflow, not a visit
+    assert [(e["kind"], e["detail"]) for e in events] == [("create", ""), ("open", "workflow")]
+    assert root in saved.path
+
+
+def test_unknown_profile_stops_before_any_spend(world, tmp_path, monkeypatch, capsys):
+    profiles_root(tmp_path, monkeypatch)
+
+    assert run_cli(world, "run", "signup", "--profile", "ghost") == 1
+
+    assert world.solves == 0 and world.driver.open_count == 0
+    out = capsys.readouterr().out
+    assert "Unknown profile 'ghost'" in out
+    assert "fleet sessions create ghost" in out
+
+
+def test_resume_in_a_profile_opens_the_same_profile(world, tmp_path, monkeypatch):
+    from browser.profiles import ProfileStore
+
+    root = profiles_root(tmp_path, monkeypatch)
+    with ProfileStore() as profiles:
+        profiles.create("main")
+    world.driver.outcome = "challenge"
+    assert run_cli(world, "run", "signup", "--profile", "main") == 2
+
+    world.driver.outcome = "submitted"
+    assert run_cli(world, "resume", "1", "--profile", "main") == 0
+
+    assert [path for path, _ in FakeBrowserManager.last.persistent_opens] == [
+        str(tmp_path / "profiles" / "main")]
+    with ProfileStore() as profiles:
+        assert profiles.get("main").opens == 2   # one per attempt, both recorded
 
 # -- `python -m app signup` (the same flow through RegistrationWorkflow) -------
 

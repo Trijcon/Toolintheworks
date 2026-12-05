@@ -4,6 +4,8 @@
 roblox_state*.json
 # Fleet identity cookie stores are session secrets too
 states/
+# Persistent browser profiles hold real sessions (python -m fleet sessions)
+profiles/
 # Local scratch databases from demos/smoke tests
 smoke_fleet.db
 # Application database contains account credentials

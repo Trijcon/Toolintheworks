@@ -7,6 +7,7 @@ Usage:
     python -m app config show / set KEY VALUE
     python -m app signup --dry-run                    # interactive signup
     python -m app workflow run signup                 # engine-driven workflow
+    python -m app workflow run signup --profile NAME  # ... in a persistent browser profile
     python -m app workflow resume <RUN_ID>            # resume blocked/failed
     python -m app workflow status [RUN_ID]
 """
@@ -276,6 +277,8 @@ def cmd_workflow_run(args) -> int:
         dry_run = getattr(args, "dry_run", False)
         # only the `resume` subcommand carries a run id
         resume_id = getattr(args, "resume", None)
+        profile_name = getattr(args, "profile", None)
+        profile_dir = None
         if resume_id:
             run_record = await runs.get_run(resume_id)
             if run_record is None:
@@ -308,6 +311,22 @@ def cmd_workflow_run(args) -> int:
                 f"{args.name} (dry-run)" if dry_run else args.name, ref_id=reg_id)
             print(f"workflow run #{run_id}: username {username}")
 
+        if profile_name:
+            # the run's browser keeps a persistent profile: whatever it
+            # leaves behind (cookies, storage) is there for the next open.
+            # Checked before anything is paid for.
+            from browser.exceptions import UnknownProfileError
+            from browser.profiles import ProfileStore
+
+            try:
+                with ProfileStore() as profiles:
+                    profile_dir = profiles.get(profile_name).path
+            except UnknownProfileError as exc:
+                print(f"[workflow] {exc} Create it first: "
+                      f"python -m fleet sessions create {profile_name}")
+                conn.close()
+                return 1
+
         if dry_run:
             # rehearsal only: no captcha spend, no proxy traffic, no account
             print("[workflow] dry-run: form is filled and Sign Up is never clicked "
@@ -323,12 +342,19 @@ def cmd_workflow_run(args) -> int:
                 conn.close()
                 return 1
 
-        async with BrowserManager(headless=False, timeout_ms=30000) as manager:
+        # with a profile only that profile's browser is started, no shared one
+        async with BrowserManager(headless=False, timeout_ms=30000,
+                                  shared=not profile_dir) as manager:
             session_kwargs = {}
             if preflight:
                 session_kwargs["proxy"] = preflight["proxy"]
                 session_kwargs["user_agent"] = preflight["user_agent"]
-            session = await manager.new_session(**session_kwargs)
+            if profile_dir:
+                session = await manager.persistent_session(profile_dir, **session_kwargs)
+                with ProfileStore() as profiles:
+                    profiles.record_open(profiles.get(profile_name), reason="workflow")
+            else:
+                session = await manager.new_session(**session_kwargs)
             driver = OSFormDriver(session.pages[0] if session.pages
                                   else await session.new_page())
             if preflight:
@@ -456,6 +482,11 @@ def main(argv: list[str] | None = None) -> int:
                         help="Fill the form but never click Sign Up (no account, "
                              "no captcha spend, no proxy traffic).")
     wrun_p.add_argument("--hold-timeout", type=float, default=300.0)
+    profile_option = dict(default=None, metavar="NAME",
+                          help="Run in a persistent browser profile created with "
+                               "`python -m fleet sessions create NAME`: the session "
+                               "continues where the last open left it.")
+    wrun_p.add_argument("--profile", **profile_option)
     wresume_p = workflow_sub.add_parser(
         "resume", help="Re-run a parked/failed run with the same identity; if the "
                        "press-and-hold appears, waits for you to do it.")
@@ -463,6 +494,7 @@ def main(argv: list[str] | None = None) -> int:
     wresume_p.add_argument("--db", default="app.db")
     wresume_p.add_argument("--hold-timeout", type=float, default=300.0,
                            help="Seconds to wait for you to complete the press-and-hold.")
+    wresume_p.add_argument("--profile", **profile_option)
     wstatus_p = workflow_sub.add_parser("status", help="Show workflow run(s).")
     wstatus_p.add_argument("id", nargs="?", default=None)
     wstatus_p.add_argument("--status", default=None, help="Filter by status.")

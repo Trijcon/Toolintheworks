@@ -39,6 +39,17 @@ class FakeRequestContext:
         return self.response
 
 
+class FakeClock:
+    """Fake of page.clock (Playwright's Clock API)."""
+
+    def __init__(self, page: "FakePage"):
+        self.page = page
+        self.installs: list = []      # the ``time`` of every install()
+
+    async def install(self, time=None) -> None:
+        self.installs.append(time)
+
+
 class FakePage:
     def __init__(self, context: FakeContext):
         self.context = context
@@ -55,9 +66,45 @@ class FakePage:
         self.evaluate_return: object = False
         # Selector -> FakeElement or None; lets tests script query_selector.
         self.elements: dict[str, "FakeElement | None"] = {}
+        self.title_text = "Fake Page"
+        self.screenshots: list[str] = []
+        # Playwright's Clock API; a test may set this to None to stand for
+        # a Playwright too old to have it.
+        self.clock: FakeClock | None = FakeClock(self)
+        self._listeners: dict[str, list] = {}
+        self.routes: list[tuple[str, object]] = []
 
     def set_default_navigation_timeout(self, timeout_ms: int) -> None:
         self.default_navigation_timeout = timeout_ms
+
+    def on(self, event: str, handler) -> None:
+        self._listeners.setdefault(event, []).append(handler)
+
+    def remove_listener(self, event: str, handler) -> None:
+        if handler in self._listeners.get(event, []):
+            self._listeners[event].remove(handler)
+
+    def listeners(self, event: str) -> list:
+        """The handlers currently listening for ``event``."""
+        return list(self._listeners.get(event, []))
+
+    def emit(self, event: str, payload) -> None:
+        """Deliver ``payload`` to the handlers listening for ``event``."""
+        for handler in list(self._listeners.get(event, [])):
+            handler(payload)
+
+    async def title(self) -> str:
+        return self.title_text
+
+    async def route(self, url: str, handler) -> None:
+        self.routes.append((url, handler))
+
+    async def unroute(self, url: str, handler=None) -> None:
+        self.routes = [entry for entry in self.routes
+                       if entry[0] != url or (handler is not None and entry[1] is not handler)]
+
+    async def screenshot(self, path: str | None = None) -> None:
+        self.screenshots.append(path)
 
     async def goto(self, url: str, wait_until: str = "load", timeout: int | None = None) -> None:
         self.goto_calls.append((url, wait_until))
@@ -112,6 +159,10 @@ class FakeContext:
         self.new_page_error: Exception | None = None
         self.init_kwargs: dict = {}
         self.storage_state_paths: list[str | None] = []
+        # Cookies added through add_cookies(); a persistent-context fake
+        # may also start with some.
+        self.cookies: list[dict] = []
+        self.add_cookies_calls: list[dict] = []
         # API responses default to 401 (not logged in); tests may override.
         default = getattr(browser, "default_api_response", None) if browser else None
         self.request = FakeRequestContext(default)
@@ -133,9 +184,14 @@ class FakeContext:
         self.pages.append(page)
         return page
 
+    async def add_cookies(self, cookies: list[dict]) -> None:
+        self.add_cookies_calls.extend(dict(cookie) for cookie in cookies)
+        self.cookies.extend(dict(cookie) for cookie in cookies)
+
     async def storage_state(self, path: str | None = None) -> dict:
+        # the path is recorded, not written: tests pass names like "saved.json"
         self.storage_state_paths.append(path)
-        return {"cookies": [{"name": "fake", "value": "1"}], "origins": []}
+        return {"cookies": self.cookies or [{"name": "fake", "value": "1"}], "origins": []}
 
     async def close(self) -> None:
         self.close_calls += 1
@@ -151,6 +207,8 @@ class FakeBrowserType:
         self.launch_kwargs: list[dict] = []
         self.launch_error: Exception | None = None
         self.launched: list[FakeBrowser] = []
+        self.persistent_calls: list[tuple[str, dict]] = []
+        self.persistent_contexts: list[FakeContext] = []
         # Pre-seeds FakeRequestContext responses for contexts created by
         # this driver (used by CLI tests before a context is reachable).
         self.default_api_response: FakeAPIResponse | None = None
@@ -163,6 +221,19 @@ class FakeBrowserType:
         browser.default_api_response = self.default_api_response
         self.launched.append(browser)
         return browser
+
+    async def launch_persistent_context(self, user_data_dir: str, **kwargs) -> FakeContext:
+        """Mirror Playwright: its own browser, one page already open, the
+        launch options on the context."""
+        self.persistent_calls.append((user_data_dir, dict(kwargs)))
+        if self.launch_error is not None:
+            raise self.launch_error
+        context = FakeContext(FakeBrowser(self, kwargs.get("headless", False)))
+        context.user_data_dir = user_data_dir
+        context.init_kwargs = {"user_data_dir": user_data_dir, **kwargs}
+        context.pages.append(FakePage(context))
+        self.persistent_contexts.append(context)
+        return context
 
 
 class FakeBrowser:
