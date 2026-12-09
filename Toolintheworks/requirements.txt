@@ -1,0 +1,9 @@
+playwright>=1.45.0
+python-dotenv>=1.0.0
+redis>=5.0
+pyautogui>=0.9.54
+pyperclip>=1.9.0
+
+# Development / tests
+pytest>=8.0
+fakeredis[lua]>=2.20
