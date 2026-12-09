@@ -1,6 +1,6 @@
 xx # Toolintheworks — Engineering handoff
 
-Updated 2026-12-09. Repository: https://github.com/Trijcon/Toolintheworks/tree/feature/fleet-core
+Updated 2026-12-09. Repository: https://github.com/Trijcon/Toolintheworks
 Branch: feature/fleet-core. Last reported code commit: db41efa (pushed, clean). Documentation commits may follow.
 Latest reported offline result: 611 passed. Earlier live-browser results: 15 reported at 0af2d00; do not assume they cover subsequent changes. This is a written independent audit fact checked alongside GLM 5.3 Flash. 
 
